@@ -2486,72 +2486,78 @@ fn render_empty_pane(
     let logo = media_cache::zaneik_logo();
     let logo_el: AnyElement = if let Some(img_arc) = logo {
         div()
-            .size(px(84.0))
+            .size(px(92.0))
             .flex()
             .items_center()
             .justify_center()
             .child(
                 img(ImageSource::Render(img_arc))
-                    .size(px(84.0))
+                    .size(px(92.0))
                     .object_fit(ObjectFit::Contain),
             )
             .into_any_element()
     } else {
         div()
-            .size(px(76.0))
-            .rounded(px(20.0))
+            .size(px(80.0))
+            .rounded(px(22.0))
             .bg(pal.accent)
             .flex()
             .items_center()
             .justify_center()
             .shadow_md()
-            .child(icon(IconKind::Chat, 34.0, hex(0xffffff)))
+            .child(icon(IconKind::Chat, 36.0, hex(0xffffff)))
             .into_any_element()
     };
 
-    let pill = |ic: IconKind, title: &'static str, sub: &'static str| {
+    let feature_card = |ic: IconKind, title: &'static str, desc: &'static str| {
         div()
-            .px(px(14.0))
-            .py(px(10.0))
-            .rounded(px(12.0))
+            .flex_1()
+            .min_w(px(210.0))
+            .p(px(14.0))
+            .rounded(px(14.0))
             .bg(pal.surface)
             .border_1()
             .border_color(pal.border)
             .flex()
-            .items_center()
-            .gap(px(10.0))
+            .items_start()
+            .gap(px(11.0))
             .child(
                 div()
-                    .size(px(30.0))
-                    .rounded(px(8.0))
+                    .size(px(34.0))
+                    .rounded(px(10.0))
                     .bg(pal.accent_soft)
                     .flex()
                     .items_center()
                     .justify_center()
                     .flex_shrink_0()
-                    .child(icon(ic, 15.0, pal.accent_fg)),
+                    .child(icon(ic, 16.5, pal.accent_fg)),
             )
             .child(
                 div()
+                    .flex_1()
+                    .min_w(px(0.0))
                     .flex()
                     .flex_col()
-                    .gap(px(1.5))
+                    .gap(px(3.0))
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(px(13.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(pal.text)
                             .child(title),
                     )
                     .child(
                         div()
+                            .whitespace_normal()
                             .text_size(px(11.5))
+                            .line_height(px(16.0))
                             .text_color(pal.muted)
-                            .child(sub),
+                            .child(desc),
                     ),
             )
     };
 
+    let ver_badge = format!("v{} · Pure Rust & GPUI", env!("CARGO_PKG_VERSION"));
     let st_open = store.clone();
     div()
         .id("chat-empty-pane")
@@ -2563,53 +2569,117 @@ fn render_empty_pane(
         .flex_col()
         .items_center()
         .justify_center()
-        .gap(px(10.0))
-        .p(px(28.0))
-        .child(logo_el)
+        .p(px(32.0))
         .child(
             div()
-                .mt(px(4.0))
-                .text_size(px(22.0))
-                .font_weight(FontWeight::BOLD)
-                .text_color(pal.text)
-                .child(t(lang, "Chào mừng đến với ZaNeik", "Welcome to ZaNeik")),
-        )
-        .child(
-            div()
-                .max_w(px(420.0))
-                .text_center()
-                .text_size(px(13.5))
-                .line_height(px(20.0))
-                .text_color(pal.muted)
-                .child(t(
-                    lang,
-                    "Chọn một cuộc trò chuyện ở danh sách bên trái để bắt đầu nhắn tin và gọi điện.",
-                    "Select a conversation from the left sidebar to start messaging and calling.",
-                )),
-        )
-        .child(
-            div()
-                .mt(px(14.0))
+                .w_full()
+                .max_w(px(560.0))
                 .flex()
-                .flex_wrap()
+                .flex_col()
                 .items_center()
-                .justify_center()
                 .gap(px(10.0))
-                .child(pill(
-                    IconKind::Sparkles,
-                    t(lang, "Thuần Rust & GPUI", "Pure Rust & GPUI"),
-                    t(lang, "Mượt mà, nhẹ RAM", "Fast & lightweight"),
-                ))
-                .child(pill(
-                    IconKind::Shield,
-                    t(lang, "Bảo mật tại chỗ", "Local-First Security"),
-                    t(lang, "Mã hóa AES-256", "AES-256 encrypted"),
-                ))
-                .child(pill(
-                    IconKind::Phone,
-                    t(lang, "Nghe gọi 1:1 & Nhóm", "1:1 & Group Calls"),
-                    t(lang, "Chia sẻ màn hình", "Screen sharing"),
-                )),
+                .child(logo_el)
+                .child(
+                    div()
+                        .mt(px(2.0))
+                        .px(px(11.0))
+                        .py(px(3.5))
+                        .rounded_full()
+                        .bg(pal.accent_soft)
+                        .border_1()
+                        .border_color(pal.border_strong)
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.accent_fg)
+                        .child(ver_badge),
+                )
+                .child(
+                    div()
+                        .mt(px(2.0))
+                        .text_size(px(26.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(pal.text)
+                        .child("ZaNeik"),
+                )
+                .child(
+                    div()
+                        .max_w(px(460.0))
+                        .text_center()
+                        .whitespace_normal()
+                        .text_size(px(13.5))
+                        .line_height(px(21.0))
+                        .text_color(pal.muted)
+                        .child(t(
+                            lang,
+                            "Trải nghiệm nhắn tin & gọi điện thế hệ mới\nXử lý bằng GPU gốc, tối ưu hóa RAM và mã hóa dữ liệu trực tiếp.",
+                            "Next-generation desktop messaging & calling — native GPU rendering, ultra-light memory footprint, and local-first encryption.",
+                        )),
+                )
+                .child(
+                    div()
+                        .mt(px(14.0))
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(10.0))
+                                .child(feature_card(
+                                    IconKind::Sparkles,
+                                    t(lang, "Render GPU trực tiếp", "Native GPU Engine"),
+                                    t(
+                                        lang,
+                                        "Biên dịch thẳng xuống DirectX, Metal & Vulkan, mượt mà ở tần số quét cao.",
+                                        "DirectX, Metal & Vulkan rendering with silky-smooth high refresh rate.",
+                                    ),
+                                ))
+                                .child(feature_card(
+                                    IconKind::Shield,
+                                    t(lang, "Bảo mật AES-256", "AES-256 Local-First"),
+                                    t(
+                                        lang,
+                                        "CSDL SQLCipher mã hóa cục bộ, khóa lưu an toàn trong OS Keyring.",
+                                        "Encrypted SQLCipher storage with keys protected by your OS Keyring.",
+                                    ),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(10.0))
+                                .child(feature_card(
+                                    IconKind::Phone,
+                                    t(lang, "Nghe gọi 1:1 & Nhóm", "1:1 & Group Calls"),
+                                    t(
+                                        lang,
+                                        "Engine VoIP thuần Rust (Opus · H.264) kèm chia sẻ màn hình sắc nét.",
+                                        "Pure Rust VoIP engine (Opus & H.264) with crisp screen sharing.",
+                                    ),
+                                ))
+                                .child(feature_card(
+                                    IconKind::Search,
+                                    t(lang, "Tìm kiếm tức thì", "Instant FTS5 Search"),
+                                    t(
+                                        lang,
+                                        "Tra cứu tin nhắn ngoại tuyến dưới 50 ms.",
+                                        "Offline message search in under 50 ms.",
+                                    ),
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .mt(px(12.0))
+                        .text_size(px(11.0))
+                        .text_color(pal.faint)
+                        .child("Local-First · Zero Electron · Open Source GPL-3.0"),
+                ),
         )
         .when(compact_layout, |el| {
             el.child(

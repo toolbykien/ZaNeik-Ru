@@ -728,22 +728,14 @@ pub async fn hydrate_threads_local_instant_async(store: Entity<AppStore>, cx: &m
     if local.is_empty() {
         return;
     }
-    let first_id = cx.update(|cx| {
-        let (valid, active_none) = {
+    cx.update(|cx| {
+        let valid = {
             let s = store.read(cx);
-            (
-                s.logged_in && s.session_gen == sess_gen && s.threads.is_empty(),
-                s.active.is_none(),
-            )
+            s.logged_in && s.session_gen == sess_gen && s.threads.is_empty()
         };
         if !valid {
-            return None;
+            return;
         }
-        let first = if active_none {
-            local.iter().find(|t| !t.hidden).map(|t| t.id.clone())
-        } else {
-            None
-        };
         let prewarm_ids: Vec<String> = local
             .iter()
             .filter(|t| !t.hidden)
@@ -758,16 +750,7 @@ pub async fn hydrate_threads_local_instant_async(store: Entity<AppStore>, cx: &m
             cx.notify();
         });
         api::prewarm_top_threads(prewarm_ids);
-        first
     });
-    if let Some(fid) = first_id {
-        cx.update(|cx| {
-            let s = store.read(cx);
-            if s.logged_in && s.session_gen == sess_gen {
-                select_thread(store.clone(), fid, cx);
-            }
-        });
-    }
 }
 
 /// Nạp danh sách hội thoại đầy đủ từ server + SQLite (bảo toàn `presence`, `last_reaction` và
