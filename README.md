@@ -2,7 +2,7 @@
 
 <img src="assets/zaneik.png" alt="ZaNeik Logo" width="112" height="112" />
 
-# ZaNeik (`zaneik`)
+# ZaNeik (`ZaNeik-Ru`)
 
 **Ứng dụng nhắn tin & gọi điện máy tính viết 100% thuần Rust trên GPUI.**  
 Không Electron · Không WebView · Nhẹ RAM · Một tệp thực thi gốc cho **Windows · macOS · Linux**

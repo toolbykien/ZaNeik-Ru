@@ -399,8 +399,8 @@ pub fn is_allowed_download_url(raw: &str) -> bool {
     };
     let host_lc = host.to_ascii_lowercase();
     if host_lc == "github.com" {
-        let prefix = format!("/{GITHUB_REPO}/releases/");
-        return url.path().starts_with(&prefix);
+        let prefix = format!("/{GITHUB_REPO}/releases/").to_ascii_lowercase();
+        return url.path().to_ascii_lowercase().starts_with(&prefix);
     }
     matches!(
         host_lc.as_str(),
