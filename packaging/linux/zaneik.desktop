@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=ZaNeik
+GenericName=Zalo Messaging Client
+Comment=Lightweight native Rust desktop client for Zalo
+Exec=zaneik %U
+Icon=zaneik
+Terminal=false
+Categories=Network;InstantMessaging;Chat;
+Keywords=zalo;zaneik;chat;messaging;call;
+StartupNotify=true
+StartupWMClass=zaneik
+X-GNOME-UsesNotifications=true

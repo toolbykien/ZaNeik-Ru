@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>ZaNeik</vendor>
+  <action id="io.zaneik.ZaNeik.unlock">
+    <description>Unlock ZaNeik</description>
+    <description xml:lang="vi">Mở khoá ZaNeik</description>
+    <message>Authenticate to unlock ZaNeik</message>
+    <message xml:lang="vi">Xác thực để mở khoá ZaNeik</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_self</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

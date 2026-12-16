@@ -1,0 +1,96 @@
+name: Báo lỗi (Bug Report)
+description: Báo cáo lỗi chức năng, giao diện, đồng bộ, gọi điện hoặc gõ tiếng Việt trên ZaNeik
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Cảm ơn bạn đã báo lỗi giúp ZaNeik ổn định hơn!
+        Vui lòng mô tả **1 lỗi cho mỗi issue** và che thông tin cá nhân/nhạy cảm trước khi đính kèm ảnh hoặc log.
+
+  - type: input
+    id: version
+    attributes:
+      label: Phiên bản ZaNeik
+      description: Xem trong Cài đặt → Hệ thống (hoặc commit hash nếu tự build)
+      placeholder: "Ví dụ: v1.2.1"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Hệ điều hành
+      options:
+        - Linux (Wayland)
+        - Linux (X11)
+        - Windows 11
+        - Windows 10
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Khác
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install_method
+    attributes:
+      label: Cách cài đặt
+      options:
+        - AppImage (Linux)
+        - Gói .deb (Linux)
+        - Setup.exe (Windows)
+        - Portable .zip (Windows)
+        - File .dmg (macOS)
+        - Tự build từ mã nguồn
+    validations:
+      required: true
+
+  - type: input
+    id: env_detail
+    attributes:
+      label: Chi tiết môi trường (tuỳ chọn)
+      description: Distro/Desktop Environment (GNOME, KDE, Hyprland...), bộ gõ tiếng Việt (Unikey, EVKey, Fcitx5, IBus...) nếu liên quan
+      placeholder: "Ví dụ: Linux Mint 22 Cinnamon + Fcitx5 Bamboo / Windows 11 + Unikey 4.6 RC2"
+    validations:
+      required: false
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Mô tả lỗi
+      description: Mô tả rõ điều gì đang xảy ra và kết quả bạn mong đợi
+      placeholder: "Thực tế: ...\nMong đợi: ..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Các bước tái hiện
+      description: Liệt kê các bước tối thiểu để tái hiện lại lỗi
+      placeholder: |
+        1. Mở hội thoại ...
+        2. Bấm vào ...
+        3. Lỗi xảy ra ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Ảnh chụp màn hình / Video / Log (tuỳ chọn)
+      description: Kéo thả ảnh/video hoặc dán đoạn log lỗi liên quan (không dán cookie/token/SĐT)
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Kiểm tra nhanh
+      options:
+        - label: Tôi đã thử trên phiên bản phát hành mới nhất hoặc kiểm tra chưa có issue trùng lặp
+          required: true
+        - label: Báo cáo này không chứa lỗ hổng bảo mật nhạy cảm (nếu có, hãy dùng mục Security Advisories)
+          required: true

@@ -1,0 +1,58 @@
+name: Đề xuất tính năng (Feature Request)
+description: Đề xuất tính năng mới hoặc cải tiến giao diện/trải nghiệm sử dụng ZaNeik
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Cảm ơn bạn đã góp ý cho ZaNeik!
+        Vui lòng đọc [Quy chuẩn quyền riêng tư & phạm vi không tiếp nhận](https://github.com/toolbykien/zaneik-ru/blob/main/CONTRIBUTING.md) trước khi gửi.
+        Dự án **không tiếp nhận** các yêu cầu vượt quyền riêng tư của người dùng khác (tìm tài khoản đã ẩn, vượt chặn kết bạn/nhắn tin, xem thông tin bị giới hạn) cũng như các tính năng spam, gửi tin hàng loạt hoặc nuôi tài khoản.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Vấn đề hoặc nhu cầu thực tế
+      description: Tính năng này giúp giải quyết bất tiện nào trong quá trình sử dụng hằng ngày của bạn?
+      placeholder: "Ví dụ: Khi bật tự khởi động cùng máy, tôi muốn ZaNeik chỉ nằm gọn dưới khay hệ thống..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: Đề xuất giải pháp / hành vi mong muốn
+      description: Mô tả cụ thể cách tính năng nên hoạt động (UI, phím tắt, tuỳ chọn trong Cài đặt...)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Nền tảng áp dụng
+      options:
+        - Tất cả (Linux / Windows / macOS)
+        - Linux
+        - Windows
+        - macOS
+    validations:
+      required: false
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: Minh hoạ / Ghi chú bổ sung (tuỳ chọn)
+      description: Đính kèm ảnh mockup, tham khảo từ Zalo PC/ứng dụng khác hoặc chi tiết kỹ thuật nếu có
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: policy_check
+    attributes:
+      label: Xác nhận tuân thủ quy chuẩn dự án
+      options:
+        - label: Đề xuất này tôn trọng quyền riêng tư của người dùng khác (không tìm tài khoản đã ẩn, không vượt chặn kết bạn hoặc chặn tin nhắn)
+          required: true
+        - label: Đề xuất này tôn trọng giới hạn của nền tảng (không phục vụ spam, gửi tin hàng loạt hoặc tự động hoá nuôi tài khoản)
+          required: true
