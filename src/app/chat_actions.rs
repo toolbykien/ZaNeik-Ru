@@ -978,7 +978,7 @@ pub async fn load_threads_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
                 Some((first_to_open, reload_active, presence_uids))
             });
 
-            let Some((first_to_open, reload_active, presence_uids)) = outcome else {
+            let Some((_first_to_open, reload_active, presence_uids)) = outcome else {
                 return;
             };
 
@@ -1014,14 +1014,9 @@ pub async fn load_threads_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
                 .detach();
             }
 
-            if let Some(first_id) = first_to_open {
-                cx.update(|cx| {
-                    let s = store.read(cx);
-                    if s.logged_in && s.session_gen == sess_gen {
-                        select_thread(store.clone(), first_id, cx);
-                    }
-                });
-            } else if let Some(aid_reload) = reload_active {
+            // Không tự động chọn hội thoại đầu tiên khi mới mở app — giữ màn hình chào mừng ZaNeik
+            // cho đến khi người dùng chủ động bấm chọn một cuộc trò chuyện.
+            if let Some(aid_reload) = reload_active {
                 let store_r = store.clone();
                 cx.spawn(async move |cx: &mut AsyncApp| {
                     let aid_bg = aid_reload.clone();

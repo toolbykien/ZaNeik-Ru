@@ -710,7 +710,7 @@ pub fn sync_autostart(enabled: bool) {
         let Ok(exe) = std::env::current_exe() else {
             return;
         };
-        let quoted = format!("\"{}\"", exe.to_string_lossy());
+        let quoted = format!("\"{}\" --autostart", exe.to_string_lossy());
         cmd.args(["add", RUN_KEY, "/v", "ZaNeik", "/t", "REG_SZ", "/d", &quoted, "/f"]);
     } else {
         cmd.args(["delete", RUN_KEY, "/v", "ZaNeik", "/f"]);

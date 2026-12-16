@@ -2486,29 +2486,70 @@ fn render_empty_pane(
     let logo = media_cache::zaneik_logo();
     let logo_el: AnyElement = if let Some(img_arc) = logo {
         div()
-            .size(px(64.0))
-            .rounded(px(16.0))
-            .overflow_hidden()
-            .bg(pal.surface2)
-            .shadow_md()
+            .size(px(84.0))
+            .flex()
+            .items_center()
+            .justify_center()
             .child(
                 img(ImageSource::Render(img_arc))
-                    .size(px(64.0))
-                    .rounded(px(16.0))
-                    .object_fit(ObjectFit::Cover),
+                    .size(px(84.0))
+                    .object_fit(ObjectFit::Contain),
             )
             .into_any_element()
     } else {
         div()
-            .size(px(64.0))
-            .rounded(px(16.0))
+            .size(px(76.0))
+            .rounded(px(20.0))
             .bg(pal.accent)
             .flex()
             .items_center()
             .justify_center()
             .shadow_md()
-            .child(icon(IconKind::Chat, 30.0, hex(0xffffff)))
+            .child(icon(IconKind::Chat, 34.0, hex(0xffffff)))
             .into_any_element()
+    };
+
+    let pill = |ic: IconKind, title: &'static str, sub: &'static str| {
+        div()
+            .px(px(14.0))
+            .py(px(10.0))
+            .rounded(px(12.0))
+            .bg(pal.surface)
+            .border_1()
+            .border_color(pal.border)
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .size(px(30.0))
+                    .rounded(px(8.0))
+                    .bg(pal.accent_soft)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .child(icon(ic, 15.0, pal.accent_fg)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.5))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.text)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(pal.muted)
+                            .child(sub),
+                    ),
+            )
     };
 
     let st_open = store.clone();
@@ -2522,21 +2563,53 @@ fn render_empty_pane(
         .flex_col()
         .items_center()
         .justify_center()
-        .gap(px(12.0))
-        .p(px(24.0))
+        .gap(px(10.0))
+        .p(px(28.0))
         .child(logo_el)
         .child(
             div()
-                .text_size(px(18.0))
-                .font_weight(FontWeight::SEMIBOLD)
+                .mt(px(4.0))
+                .text_size(px(22.0))
+                .font_weight(FontWeight::BOLD)
                 .text_color(pal.text)
-                .child(t(lang, "Chọn một hội thoại", "Select a conversation")),
+                .child(t(lang, "Chào mừng đến với ZaNeik", "Welcome to ZaNeik")),
         )
         .child(
             div()
+                .max_w(px(420.0))
+                .text_center()
                 .text_size(px(13.5))
+                .line_height(px(20.0))
                 .text_color(pal.muted)
-                .child(t(lang, "Tin nhắn sẽ hiện ở đây.", "Messages will appear here.")),
+                .child(t(
+                    lang,
+                    "Chọn một cuộc trò chuyện ở danh sách bên trái để bắt đầu nhắn tin và gọi điện.",
+                    "Select a conversation from the left sidebar to start messaging and calling.",
+                )),
+        )
+        .child(
+            div()
+                .mt(px(14.0))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_center()
+                .gap(px(10.0))
+                .child(pill(
+                    IconKind::Sparkles,
+                    t(lang, "Thuần Rust & GPUI", "Pure Rust & GPUI"),
+                    t(lang, "Mượt mà, nhẹ RAM", "Fast & lightweight"),
+                ))
+                .child(pill(
+                    IconKind::Shield,
+                    t(lang, "Bảo mật tại chỗ", "Local-First Security"),
+                    t(lang, "Mã hóa AES-256", "AES-256 encrypted"),
+                ))
+                .child(pill(
+                    IconKind::Phone,
+                    t(lang, "Nghe gọi 1:1 & Nhóm", "1:1 & Group Calls"),
+                    t(lang, "Chia sẻ màn hình", "Screen sharing"),
+                )),
         )
         .when(compact_layout, |el| {
             el.child(

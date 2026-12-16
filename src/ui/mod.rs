@@ -204,6 +204,20 @@ impl RootShell {
             system::SystemManager::set_window_focused(active);
             if !active {
                 this.cancel_droplet_drag(cx);
+                let vp = window.viewport_size();
+                if f32::from(vp.width) < 50.0 || f32::from(vp.height) < 50.0 {
+                    let mut closed_lb = false;
+                    this.store.update(cx, |s, cx| {
+                        if s.lightbox.is_some() {
+                            s.lightbox = None;
+                            closed_lb = true;
+                            cx.notify();
+                        }
+                    });
+                    if closed_lb {
+                        crate::app::media_cache::release_after_lightbox();
+                    }
+                }
             } else if this.store.read(cx).logged_in {
                 if this.store.read(cx).app_lock.locked() {
                     return;
@@ -216,6 +230,20 @@ impl RootShell {
             let vp = window.viewport_size();
             let w = f32::from(vp.width) as f64;
             let h = f32::from(vp.height) as f64;
+            if w < 50.0 || h < 50.0 {
+                // Cửa sổ vừa bị thu nhỏ (minimize) -> tự động tắt trình xem ảnh (Lightbox).
+                let mut closed_lb = false;
+                this.store.update(cx, |s, cx| {
+                    if s.lightbox.is_some() {
+                        s.lightbox = None;
+                        closed_lb = true;
+                        cx.notify();
+                    }
+                });
+                if closed_lb {
+                    crate::app::media_cache::release_after_lightbox();
+                }
+            }
             if this.store.read(cx).logged_in && w >= 700.0 && h >= 480.0 {
                 let max = window.is_maximized();
                 this.pending_geom = Some((w, h, max));

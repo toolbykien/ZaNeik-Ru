@@ -1660,11 +1660,18 @@ impl Render for StorageModalView {
                     .flex()
                     .items_center()
                     .gap(px(6.0))
-                    .child(icon(IconKind::Shield, 13.5, pal.green))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .child(icon(IconKind::Shield, 13.5, pal.green)),
+                    )
                     .child(
                         div()
                             .flex_1()
+                            .min_w(px(0.0))
+                            .whitespace_normal()
                             .text_size(px(11.0))
+                            .line_height(px(15.0))
                             .text_color(pal.muted)
                             .child(t(
                                 lang,

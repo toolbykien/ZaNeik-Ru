@@ -47,6 +47,97 @@ fn detect_display_hz(cx: &App) -> u32 {
         .unwrap_or(120)
 }
 
+/// Đưa cửa sổ chính của ZaNeik lên trên cùng (foreground) trên Windows, vượt qua
+/// cơ chế chặn focus-stealing khi gọi từ khay hệ thống (tray) hoặc tiến trình thứ 2.
+#[cfg(target_os = "windows")]
+fn bring_app_window_to_foreground() {
+    use windows_sys::core::BOOL;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, EnumWindows, GetForegroundWindow, GetWindowTextW,
+        GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindowVisible,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW, SetForegroundWindow,
+        SetWindowPos, ShowWindow,
+    };
+
+    struct FindCtx {
+        pid: u32,
+        found: HWND,
+    }
+
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam as *mut FindCtx);
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid != ctx.pid || IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        let mut buf = [0u16; 64];
+        let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if len > 0 {
+            let title = String::from_utf16_lossy(&buf[..len as usize]);
+            if title.starts_with("ZaNeik") {
+                ctx.found = hwnd;
+                return 0;
+            }
+        }
+        1
+    }
+
+    unsafe {
+        let mut ctx = FindCtx {
+            pid: GetCurrentProcessId(),
+            found: core::ptr::null_mut(),
+        };
+        EnumWindows(Some(enum_cb), &mut ctx as *mut FindCtx as LPARAM);
+        let hwnd = ctx.found;
+        if hwnd.is_null() {
+            return;
+        }
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            ShowWindow(hwnd, SW_SHOW);
+        }
+        let fg = GetForegroundWindow();
+        let fg_tid = if !fg.is_null() {
+            GetWindowThreadProcessId(fg, core::ptr::null_mut())
+        } else {
+            0
+        };
+        let cur_tid = GetCurrentThreadId();
+        let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(fg_tid, cur_tid, 1) != 0;
+        // Kỹ thuật nâng Z-order an toàn (TOPMOST -> NOTOPMOST) để cửa sổ luôn nổi lên trước app khác.
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        );
+        SetWindowPos(
+            hwnd,
+            HWND_NOTOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        );
+        BringWindowToTop(hwnd);
+        SetForegroundWindow(hwnd);
+        if attached {
+            AttachThreadInput(fg_tid, cur_tid, 0);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn bring_app_window_to_foreground() {}
+
 fn open_main_window(
     store: Entity<app::AppStore>,
     boot_win: &system::StartupWindowPlan,
@@ -111,6 +202,18 @@ fn open_main_window(
         // để khi mở lại từ biểu tượng tray luôn khôi phục đúng hình học cửa sổ.
         let store_close = store_win.clone();
         window.on_window_should_close(cx, move |window, cx| {
+            // Tự động tắt trình xem ảnh (Lightbox) khi ẩn cửa sổ xuống khay hệ thống.
+            let mut closed_lb = false;
+            store_close.update(cx, |s, cx| {
+                if s.lightbox.is_some() {
+                    s.lightbox = None;
+                    closed_lb = true;
+                    cx.notify();
+                }
+            });
+            if closed_lb {
+                crate::app::media_cache::release_after_lightbox();
+            }
             if store_close.read(cx).logged_in {
                 let vp = window.viewport_size();
                 system::SystemManager::save_window_geometry(
@@ -131,6 +234,7 @@ fn open_main_window(
             *reopening_main.borrow_mut() = false;
             cx.update(|cx| {
                 cx.activate(true);
+                bring_app_window_to_foreground();
             });
         }
         Err(err) => {
@@ -607,6 +711,7 @@ fn main() {
                         {
                             if h.update(cx, |_, window, _| window.activate_window()).is_ok() {
                                 cx.activate(true);
+                                bring_app_window_to_foreground();
                             } else {
                                 *main_win_sub.borrow_mut() = None;
                                 open_main_window(
@@ -768,7 +873,13 @@ fn main() {
             .detach();
         }
 
+        // Chỉ khởi động ẩn xuống khay hệ thống khi được chạy bởi Windows Autostart (`--autostart`)
+        // hoặc có cờ `--minimized`/`--hidden`. Khi người dùng chủ động click icon mở app,
+        // luôn mở cửa sổ chính ngay lập tức.
+        let launched_by_autostart = std::env::args()
+            .any(|a| matches!(a.as_str(), "--autostart" | "--minimized" | "--hidden"));
         let start_minimized = store.read(cx).shell_settings.start_minimized
+            && launched_by_autostart
             && !selftest::is_headless_self_test();
         if start_minimized && boot_win.has_saved_session {
             system::SystemManager::set_window_focused(false);
