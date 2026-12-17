@@ -356,6 +356,7 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
                 s.rail_tab = 0;
                 let mut open_first = None;
                 if on_cloud {
+                    s.side_tab = 0;
                     s.stranger_filter = false;
                     let cloud_id = chat_actions::resolve_cloud_id(s);
                     open_first = s
@@ -365,6 +366,8 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
                             !t.cloud
                                 && cloud_id.as_deref() != Some(t.id.as_str())
                                 && !t.hidden
+                                && !crate::ui::sidebar::is_other_thread(t)
+                                && !crate::ui::sidebar::is_stranger_thread(t)
                                 && crate::ui::sidebar::is_active_conversation(t, None)
                         })
                         .map(|t| t.id.clone());
