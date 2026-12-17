@@ -5217,19 +5217,28 @@ pub fn render_person_card(
             ));
 
             if is_friend {
+                let is_feed_blocked = store.read(cx).blocked_feed_uids.contains(&person.uid);
                 let st_bf = store.clone();
                 let uid_bf = person.uid.clone();
                 mlist = mlist.child(menu_row(
                     "pc-m-blockfeed",
-                    IconKind::EyeOff,
-                    t(lang, "Chặn xem Nhật ký", "Block Timeline"),
-                    false,
+                    if is_feed_blocked {
+                        IconKind::Eye
+                    } else {
+                        IconKind::EyeOff
+                    },
+                    if is_feed_blocked {
+                        t(lang, "Bỏ chặn xem Nhật ký", "Unblock Timeline")
+                    } else {
+                        t(lang, "Chặn xem Nhật ký", "Block Timeline")
+                    },
+                    is_feed_blocked,
                     false,
                     Box::new(move |_, cx| {
                         social_actions::block_feed_now(
                             st_bf.clone(),
                             uid_bf.clone(),
-                            true,
+                            !is_feed_blocked,
                             cx,
                         );
                     }),

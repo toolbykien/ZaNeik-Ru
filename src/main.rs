@@ -884,14 +884,15 @@ fn main() {
         if start_minimized && boot_win.has_saved_session {
             system::SystemManager::set_window_focused(false);
             hidden_by_tray.set(true);
-            // DBus và Shell_NotifyIcon đăng ký bất đồng bộ. Không chặn luồng giao diện.
+            // DBus và Shell_NotifyIcon đăng ký bất đồng bộ (khi mới khởi động Windows,
+            // Taskbar `explorer.exe` có thể mất vài giây để sẵn sàng). Không chặn luồng UI.
             cx.spawn(async move |cx: &mut AsyncApp| {
-                for _ in 0..20 {
+                for _ in 0..100 {
                     if system::SystemManager::tray_available() || !hidden_by_tray.get() {
                         break;
                     }
                     cx.background_executor()
-                        .timer(std::time::Duration::from_millis(50))
+                        .timer(std::time::Duration::from_millis(100))
                         .await;
                 }
                 let stay_hidden = system::should_start_hidden(

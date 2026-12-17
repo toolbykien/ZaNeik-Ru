@@ -755,11 +755,26 @@ mod platform {
                 nid.hIcon = current_icon;
                 write_tip(&mut nid.szTip, &window_title(current_unread));
 
-                if Shell_NotifyIconW(NIM_ADD, &nid) == 0 {
+                // Khi khởi động cùng Windows, Taskbar (`explorer.exe`) có thể chưa sẵn sàng ngay lập tức.
+                // Thử lại `Shell_NotifyIconW(NIM_ADD)` tối đa ~10 giây trước khi bỏ cuộc.
+                let mut added = false;
+                for attempt in 0..40 {
+                    if crate::system::is_quitting() {
+                        break;
+                    }
+                    if Shell_NotifyIconW(NIM_ADD, &nid) != 0 {
+                        added = true;
+                        break;
+                    }
+                    if attempt < 39 {
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                    }
+                }
+                if !added {
                     if !current_icon.is_null() {
                         DestroyIcon(current_icon);
                     }
-                    warn!("[shell] không thể đăng ký Win32 Shell_NotifyIconW");
+                    warn!("[shell] không thể đăng ký Win32 Shell_NotifyIconW sau nhiều lần thử");
                     return;
                 }
 

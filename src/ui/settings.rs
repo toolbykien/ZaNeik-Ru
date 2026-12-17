@@ -4989,7 +4989,7 @@ impl SettingsModalView {
             if lang.is_en() {
                 format!("{newer_count} newer release(s) since {cur_ver} · Click to preview diff")
             } else {
-                format!("Có {newer_count} bản phát hành mới kể từ {cur_ver} · Bấm để xem diff")
+                format!("Có {newer_count} bản phát hành mới kể từ {cur_ver} · Bấm để xem thay đổi")
             }
         } else if let Some(first) = upd.releases.first() {
             if lang.is_en() {

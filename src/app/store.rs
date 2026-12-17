@@ -71,6 +71,8 @@ pub struct AppStore {
     pub thread_mute_sub: bool,
     pub side_ctx: Option<SideCtxMenu>,
     pub add_to_group_for: Option<String>,
+    /// Danh sách UID bạn bè đang bị chặn xem Nhật ký (để hiển thị & bật/tắt trạng thái ngay trong UI).
+    pub blocked_feed_uids: HashSet<String>,
     pub confirm_thread_act: Option<(String, String, String)>,
     pub hide_conv_for: Option<(String, String)>,
     pub unlocked_hidden: HashSet<String>,
@@ -341,6 +343,7 @@ impl AppStore {
             thread_mute_sub: false,
             side_ctx: None,
             add_to_group_for: None,
+            blocked_feed_uids: HashSet::new(),
             confirm_thread_act: None,
             hide_conv_for: None,
             unlocked_hidden: HashSet::new(),
@@ -1024,6 +1027,7 @@ impl AppStore {
         self.send_card_open = false;
         self.group_call_pick_open = false;
         self.add_to_group_for = None;
+        self.blocked_feed_uids.clear();
         self.confirm_thread_act = None;
         self.hide_conv_for = None;
         self.label_filter = None;
@@ -1391,6 +1395,7 @@ impl AppStore {
         self.reminder_detail = None;
         self.sticker_preview_pack = None;
         self.add_to_group_for = None;
+        self.blocked_feed_uids.clear();
         self.confirm_thread_act = None;
         self.hide_conv_for = None;
         self.msg_preview_modal = None;

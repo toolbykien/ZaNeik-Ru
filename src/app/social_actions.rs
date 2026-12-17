@@ -1294,8 +1294,20 @@ pub fn block_feed_now(store: Entity<AppStore>, uid: String, block: bool, cx: &mu
     if !logged_in {
         return;
     }
+    // Cập nhật lạc quan để UI phản hồi ngay lập tức; hoàn tác nếu API lỗi.
+    let prev_blocked = store.update(cx, |s, cx| {
+        let was = s.blocked_feed_uids.contains(&uid);
+        if block {
+            s.blocked_feed_uids.insert(uid.clone());
+        } else {
+            s.blocked_feed_uids.remove(&uid);
+        }
+        cx.notify();
+        was
+    });
+    let uid_bg = uid.clone();
     cx.spawn(async move |cx: &mut AsyncApp| {
-        let res = spawn_bg(async move { api::set_block_feed(&uid, block).await }).await;
+        let res = spawn_bg(async move { api::set_block_feed(&uid_bg, block).await }).await;
         match res {
             Ok(Ok(())) => {
                 let lang = lang_of(&store, cx);
@@ -1306,8 +1318,32 @@ pub fn block_feed_now(store: Entity<AppStore>, uid: String, block: bool, cx: &mu
                 };
                 toast_async_if_sess(&store, sess_gen, msg, false, cx);
             }
-            Ok(Err(e)) => toast_async_if_sess(&store, sess_gen, e, true, cx),
-            Err(e) => toast_async_if_sess(&store, sess_gen, e.to_string(), true, cx),
+            Ok(Err(e)) => {
+                store.update(cx, |s, cx| {
+                    if s.session_gen == sess_gen {
+                        if prev_blocked {
+                            s.blocked_feed_uids.insert(uid.clone());
+                        } else {
+                            s.blocked_feed_uids.remove(&uid);
+                        }
+                        cx.notify();
+                    }
+                });
+                toast_async_if_sess(&store, sess_gen, e, true, cx);
+            }
+            Err(e) => {
+                store.update(cx, |s, cx| {
+                    if s.session_gen == sess_gen {
+                        if prev_blocked {
+                            s.blocked_feed_uids.insert(uid.clone());
+                        } else {
+                            s.blocked_feed_uids.remove(&uid);
+                        }
+                        cx.notify();
+                    }
+                });
+                toast_async_if_sess(&store, sess_gen, e.to_string(), true, cx);
+            }
         }
     })
     .detach();
