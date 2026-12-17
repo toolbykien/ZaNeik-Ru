@@ -1,9 +1,11 @@
 name: Cross-Platform Release
 
 on:
-  push:
-    tags:
-      - 'v*'
+  # Tạm tắt trigger theo tag để tránh tự build lại khi bấm Publish Draft Release trên GitHub.
+  # Bỏ comment 3 dòng dưới nếu sau này muốn tự động build khi `git push origin v*`:
+  # push:
+  #   tags:
+  #     - 'v*'
   workflow_dispatch:
     inputs:
       build_linux_deb_appimage:
