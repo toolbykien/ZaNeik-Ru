@@ -327,7 +327,17 @@ pub struct Palette {
 #[allow(dead_code)]
 pub type ThemePalette = Palette;
 
-/// Returns whether the configured theme (`"light"`, `"dark"`, or `"system"`) resolves to light mode.
+/// Bộ "Signature Themes" có cá tính riêng: (id, tên VI, tên EN, nền khung, nền thẻ, màu nhấn gợi ý).
+pub const SIGNATURE_THEMES: &[(&str, &str, &str, u32, u32, u32)] = &[
+    ("ocean", "ZaNeik Ocean", "ZaNeik Ocean", 0x061120, 0x0d2138, 0x0ea5e9),
+    ("oled", "Obsidian OLED", "Obsidian OLED", 0x000000, 0x0d1016, 0x38bdf8),
+    ("catppuccin", "Catppuccin Mocha", "Catppuccin Mocha", 0x181825, 0x24273a, 0x89b4fa),
+    ("nord", "Nordic Frost", "Nordic Frost", 0x242933, 0x3b4252, 0x88c0d0),
+    ("emerald", "Emerald Forest", "Emerald Forest", 0x041411, 0x0e2c25, 0x10b981),
+    ("amethyst", "Midnight Amethyst", "Midnight Amethyst", 0x0f091a, 0x1d1430, 0xa855f7),
+];
+
+/// Returns whether the configured theme resolves to light mode.
 #[inline]
 pub fn is_light_theme(theme: &str) -> bool {
     let t = theme.trim();
@@ -375,12 +385,20 @@ pub fn dark_palette() -> Palette {
         is_dark: true,
         bg: hex(0x070a10),
         bg2: hex(0x0b0f17),
-        rail: hex(0x07090f),
-        rail_fg: hex(0x8a97ad),
+        rail: hex(if is_default {
+            0x07090f
+        } else {
+            mix_rgb(0x07090f, acc_rgb, 0.12)
+        }),
+        rail_fg: hex(if is_default {
+            0x8a97ad
+        } else {
+            mix_rgb(0x8a97ad, acc_rgb, 0.18)
+        }),
         rail_ink_rgb: 0xffffff,
         rail_ink: hex(0xffffff),
-        rail_hover: hexa(0xffffff, 0.07),
-        rail_active: hexa(acc_rgb, 0.17),
+        rail_hover: hexa(acc_rgb, 0.12),
+        rail_active: hexa(acc_rgb, 0.22),
         panel2: hex(0x121826),
         chat_bg: hex(0x080c13),
         surface: hex(0x111622),
@@ -504,12 +522,194 @@ pub fn light_palette() -> Palette {
     }
 }
 
-/// Trả về bảng màu ứng với `shell_settings.theme` (`"light"` | `"dark"` | `"system"`).
-pub fn palette(theme: &str) -> Palette {
-    if is_light_theme(theme) {
-        light_palette()
+/// Đồng bộ màu thanh điều hướng trái (Rail) & màu nhấn mặc định theo Signature Theme.
+fn apply_signature_rail_and_accent(
+    p: &mut Palette,
+    rail_bg: u32,
+    rail_fg: u32,
+    sig_accent: u32,
+) {
+    let custom_primary = ACTIVE_PRIMARY_RGB.load(Ordering::Relaxed) != DEFAULT_PRIMARY_SENTINEL;
+    let eff_acc = if custom_primary { p.accent_rgb } else { sig_accent };
+    p.rail = hex(if custom_primary {
+        mix_rgb(rail_bg, eff_acc, 0.14)
     } else {
-        dark_palette()
+        rail_bg
+    });
+    p.rail_fg = hex(rail_fg);
+    p.rail_hover = hexa(eff_acc, 0.14);
+    p.rail_active = hexa(eff_acc, 0.24);
+    if !custom_primary {
+        let acc2 = mix_rgb(eff_acc, 0xffffff, 0.20);
+        let acc_fg = readable_accent_fg_rgb(eff_acc, true);
+        let ink = contrast_ink_rgb(eff_acc);
+        let mine = mix_rgb(eff_acc, 0x0b1220, 0.56);
+        let g0 = mix_rgb(eff_acc, 0xffffff, 0.16);
+        let g1 = mix_rgb(eff_acc, 0x0b1220, 0.22);
+        let gh0 = mix_rgb(eff_acc, 0xffffff, 0.26);
+        let gh1 = mix_rgb(eff_acc, 0x0b1220, 0.12);
+        p.accent_rgb = eff_acc;
+        p.accent = hex(eff_acc);
+        p.accent2 = hex(acc2);
+        p.accent_fg = hex(acc_fg);
+        p.accent_soft = hexa(eff_acc, 0.18);
+        p.accent_border = hexa(acc2, 0.34);
+        p.accent_ink = hex(ink);
+        p.accent_grad_start = hex(g0);
+        p.accent_grad_end = hex(g1);
+        p.accent_grad_hover_start = hex(gh0);
+        p.accent_grad_hover_end = hex(gh1);
+        p.mine = hex(mine);
+        p.mine_border = hexa(acc2, 0.32);
+    }
+}
+
+/// Trả về bảng màu ứng với `shell_settings.theme`
+/// (`"light"` | `"dark"` | `"system"` | `"ocean"` | `"oled"` | `"catppuccin"` | `"nord"` | `"emerald"` | `"amethyst"`).
+pub fn palette(theme: &str) -> Palette {
+    match theme.trim().to_ascii_lowercase().as_str() {
+        "ocean" => {
+            let mut p = dark_palette();
+            p.bg = hex(0x050e1a);
+            p.bg2 = hex(0x081526);
+            p.panel2 = hex(0x0a1c30);
+            p.chat_bg = hex(0x071322);
+            p.surface = hex(0x0d2036);
+            p.surface2 = hex(0x132b46);
+            p.surface3 = hex(0x1a385a);
+            p.glass = hexa(0x0a1a2e, 0.88);
+            p.border = hexa(0x7dd3fc, 0.13);
+            p.line_soft = hexa(0x7dd3fc, 0.08);
+            p.border_strong = hexa(0x7dd3fc, 0.24);
+            p.composer_bg = hex(0x0b1c30);
+            p.pinned_bg = hexa(0x0ea5e9, 0.11);
+            p.hover_subtle = hexa(0x38bdf8, 0.08);
+            p.text = hex(0xf0f7ff);
+            p.text2 = hex(0xcbe0f5);
+            p.muted = hex(0x88a8c9);
+            p.faint = hex(0x5b7da0);
+            apply_signature_rail_and_accent(&mut p, 0x09203b, 0x93c5fd, 0x0ea5e9);
+            p
+        }
+        "oled" => {
+            let mut p = dark_palette();
+            p.bg = hex(0x000000);
+            p.bg2 = hex(0x050608);
+            p.panel2 = hex(0x080a0e);
+            p.chat_bg = hex(0x000000);
+            p.surface = hex(0x0b0d12);
+            p.surface2 = hex(0x13161e);
+            p.surface3 = hex(0x1b202b);
+            p.glass = hexa(0x080a0e, 0.92);
+            p.border = hexa(0xffffff, 0.11);
+            p.line_soft = hexa(0xffffff, 0.07);
+            p.border_strong = hexa(0xffffff, 0.22);
+            p.composer_bg = hex(0x090b10);
+            p.hover_subtle = hexa(0xffffff, 0.06);
+            p.text = hex(0xffffff);
+            p.text2 = hex(0xd6dce6);
+            p.muted = hex(0x8e98a8);
+            p.faint = hex(0x5e6775);
+            apply_signature_rail_and_accent(&mut p, 0x05070a, 0xa1b0c4, 0x38bdf8);
+            p
+        }
+        "catppuccin" => {
+            let mut p = dark_palette();
+            p.bg = hex(0x11111b);
+            p.bg2 = hex(0x181825);
+            p.panel2 = hex(0x181825);
+            p.chat_bg = hex(0x1e1e2e);
+            p.surface = hex(0x24273a);
+            p.surface2 = hex(0x313244);
+            p.surface3 = hex(0x45475a);
+            p.glass = hexa(0x1e1e2e, 0.88);
+            p.border = hexa(0xcdd6f4, 0.11);
+            p.line_soft = hexa(0xcdd6f4, 0.07);
+            p.border_strong = hexa(0xcdd6f4, 0.22);
+            p.composer_bg = hex(0x181825);
+            p.hover_subtle = hexa(0xcdd6f4, 0.06);
+            p.text = hex(0xcdd6f4);
+            p.text2 = hex(0xbac2de);
+            p.muted = hex(0xa6adc8);
+            p.faint = hex(0x6c7086);
+            apply_signature_rail_and_accent(&mut p, 0x181828, 0xb4befe, 0x89b4fa);
+            p
+        }
+        "nord" => {
+            let mut p = dark_palette();
+            p.bg = hex(0x20252e);
+            p.bg2 = hex(0x242933);
+            p.panel2 = hex(0x282e39);
+            p.chat_bg = hex(0x2e3440);
+            p.surface = hex(0x353c4a);
+            p.surface2 = hex(0x3b4252);
+            p.surface3 = hex(0x434c5e);
+            p.glass = hexa(0x2e3440, 0.88);
+            p.border = hexa(0xd8dee9, 0.12);
+            p.line_soft = hexa(0xd8dee9, 0.07);
+            p.border_strong = hexa(0xd8dee9, 0.24);
+            p.composer_bg = hex(0x282e39);
+            p.hover_subtle = hexa(0x88c0d0, 0.08);
+            p.text = hex(0xeceff4);
+            p.text2 = hex(0xd8dee9);
+            p.muted = hex(0xa5b1c2);
+            p.faint = hex(0x7b88a1);
+            apply_signature_rail_and_accent(&mut p, 0x252d3a, 0x9ec5d6, 0x88c0d0);
+            p
+        }
+        "emerald" => {
+            let mut p = dark_palette();
+            p.bg = hex(0x04120f);
+            p.bg2 = hex(0x071a16);
+            p.panel2 = hex(0x09211c);
+            p.chat_bg = hex(0x081d18);
+            p.surface = hex(0x0e2b24);
+            p.surface2 = hex(0x143830);
+            p.surface3 = hex(0x1c493f);
+            p.glass = hexa(0x081d18, 0.88);
+            p.border = hexa(0x6ee7b7, 0.13);
+            p.line_soft = hexa(0x6ee7b7, 0.08);
+            p.border_strong = hexa(0x6ee7b7, 0.24);
+            p.composer_bg = hex(0x0b241e);
+            p.pinned_bg = hexa(0x10b981, 0.12);
+            p.hover_subtle = hexa(0x34d399, 0.08);
+            p.text = hex(0xecfdf5);
+            p.text2 = hex(0xc7ebd9);
+            p.muted = hex(0x88baa5);
+            p.faint = hex(0x5a8c78);
+            apply_signature_rail_and_accent(&mut p, 0x07231c, 0x86efac, 0x10b981);
+            p
+        }
+        "amethyst" => {
+            let mut p = dark_palette();
+            p.bg = hex(0x0d0817);
+            p.bg2 = hex(0x120c20);
+            p.panel2 = hex(0x171028);
+            p.chat_bg = hex(0x140e23);
+            p.surface = hex(0x1e1633);
+            p.surface2 = hex(0x281e42);
+            p.surface3 = hex(0x342855);
+            p.glass = hexa(0x140e23, 0.88);
+            p.border = hexa(0xd8b4fe, 0.13);
+            p.line_soft = hexa(0xd8b4fe, 0.08);
+            p.border_strong = hexa(0xd8b4fe, 0.25);
+            p.composer_bg = hex(0x1a132c);
+            p.pinned_bg = hexa(0xa855f7, 0.13);
+            p.hover_subtle = hexa(0xc084fc, 0.08);
+            p.text = hex(0xf5f0ff);
+            p.text2 = hex(0xdccff5);
+            p.muted = hex(0xa896c9);
+            p.faint = hex(0x766599);
+            apply_signature_rail_and_accent(&mut p, 0x19102e, 0xd8b4fe, 0xa855f7);
+            p
+        }
+        _ => {
+            if is_light_theme(theme) {
+                light_palette()
+            } else {
+                dark_palette()
+            }
+        }
     }
 }
 
@@ -521,6 +721,106 @@ pub fn msg_font_px(size: &str) -> f32 {
         "lg" | "large" => 16.0,
         _ => 14.0,
     }
+}
+
+/// Đồng bộ màu nền & chữ thanh tiêu đề Windows (Titlebar) theo đúng màu chủ đề hiện hành
+/// qua DWM API (`DWMWA_USE_IMMERSIVE_DARK_MODE`, `DWMWA_CAPTION_COLOR`, `DWMWA_TEXT_COLOR`).
+#[cfg(target_os = "windows")]
+fn sync_windows_titlebar_theme(theme: &str, pal: Palette) {
+    use windows_sys::core::BOOL;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId};
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: HWND,
+            dwattribute: u32,
+            pvattribute: *const core::ffi::c_void,
+            cbattribute: u32,
+        ) -> i32;
+    }
+
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    const DWMWA_CAPTION_COLOR: u32 = 35;
+    const DWMWA_TEXT_COLOR: u32 = 36;
+
+    #[inline]
+    fn rgb_to_colorref(rgb: u32) -> u32 {
+        let r = (rgb >> 16) & 0xff;
+        let g = (rgb >> 8) & 0xff;
+        let b = rgb & 0xff;
+        r | (g << 8) | (b << 16)
+    }
+
+    let (cap_rgb, txt_rgb) = match theme.trim().to_ascii_lowercase().as_str() {
+        "ocean" => (0x050e1a, 0xf0f7ff),
+        "oled" => (0x000000, 0xffffff),
+        "catppuccin" => (0x11111b, 0xcdd6f4),
+        "nord" => (0x20252e, 0xeceff4),
+        "emerald" => (0x04120f, 0xecfdf5),
+        "amethyst" => (0x0d0817, 0xf5f0ff),
+        _ => {
+            if pal.is_dark {
+                (0x070a10, 0xeef3fb)
+            } else {
+                (0xf3f6fb, 0x0f172a)
+            }
+        }
+    };
+
+    struct Ctx {
+        pid: u32,
+        dark: i32,
+        caption: u32,
+        text: u32,
+    }
+
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &*(lparam as *const Ctx);
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == ctx.pid {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &ctx.dark as *const i32 as *const core::ffi::c_void,
+                core::mem::size_of::<i32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_CAPTION_COLOR,
+                &ctx.caption as *const u32 as *const core::ffi::c_void,
+                core::mem::size_of::<u32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_TEXT_COLOR,
+                &ctx.text as *const u32 as *const core::ffi::c_void,
+                core::mem::size_of::<u32>() as u32,
+            );
+        }
+        1
+    }
+
+    unsafe {
+        let ctx = Ctx {
+            pid: GetCurrentProcessId(),
+            dark: if pal.is_dark { 1 } else { 0 },
+            caption: rgb_to_colorref(cap_rgb),
+            text: rgb_to_colorref(txt_rgb),
+        };
+        EnumWindows(Some(enum_cb), &ctx as *const Ctx as LPARAM);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn sync_windows_titlebar_theme(_theme: &str, _pal: Palette) {}
+
+/// Áp dụng ngay màu thanh tiêu đề Windows cho mọi cửa sổ đang hiển thị theo chủ đề `theme`.
+pub fn refresh_windows_titlebar(theme: &str) {
+    sync_windows_titlebar_theme(theme, palette(theme));
 }
 
 /// Đồng bộ chế độ sáng/tối của `gpui_component::Theme` khớp với `shell_settings.theme`.
@@ -537,7 +837,15 @@ pub fn sync_gpui_component_theme(theme: &str, window: Option<&mut Window>, cx: &
     } else {
         ThemeMode::Dark
     };
-    let target_tag: u8 = if light { 2 } else { 1 };
+    let target_tag: u8 = match theme.trim().to_ascii_lowercase().as_str() {
+        "ocean" => 3,
+        "oled" => 4,
+        "catppuccin" => 5,
+        "nord" => 6,
+        "emerald" => 7,
+        "amethyst" => 8,
+        _ => if light { 2 } else { 1 },
+    };
     let mode_changed = cx
         .try_global::<Theme>()
         .map(|t| t.mode != target)
@@ -553,15 +861,12 @@ pub fn sync_gpui_component_theme(theme: &str, window: Option<&mut Window>, cx: &
             || SYNCED_PRIMARY_RGB.load(Ordering::Relaxed) != active_primary
             || Theme::global(cx).font_family.as_ref() != active_font)
     {
-        let pal = if light {
-            light_palette()
-        } else {
-            dark_palette()
-        };
+        let pal = palette(theme);
         Theme::update(cx, |th| {
             th.font_family = active_font.into();
             apply_component_palette(th, pal);
         });
+        sync_windows_titlebar_theme(theme, pal);
         SYNCED_THEME_STATE.store(target_tag, Ordering::Relaxed);
         SYNCED_PRIMARY_RGB.store(active_primary, Ordering::Relaxed);
     }

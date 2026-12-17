@@ -2264,6 +2264,130 @@ impl SettingsModalView {
                     ),
                 ],
             ))
+            // 2b. Bộ "Signature Themes" có cá tính riêng
+            .child({
+                let mut grid = div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(8.0));
+                for &(tid, vi_name, en_name, bg_rgb, surf_rgb, acc_rgb) in super::theme::SIGNATURE_THEMES {
+                    let active = cur_theme == tid;
+                    let st_sig = self.store.clone();
+                    let label = t(lang, vi_name, en_name);
+                    let id_str = SharedString::from(format!("set-sig-theme-{tid}"));
+                    grid = grid.child(
+                        div()
+                            .id(id_str)
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .rounded(px(10.0))
+                            .bg(if active { pal.accent_soft } else { pal.surface2 })
+                            .border_1()
+                            .border_color(if active { pal.accent } else { pal.border })
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(pal.surface3))
+                            .on_click(move |_, window, cx| {
+                                apply_shell_patch(
+                                    &st_sig,
+                                    json!({ "theme": tid }),
+                                    Some(window),
+                                    cx,
+                                );
+                            })
+                            .child(
+                                div()
+                                    .size(px(20.0))
+                                    .rounded(px(6.0))
+                                    .bg(hex(bg_rgb))
+                                    .border_1()
+                                    .border_color(pal.border_strong)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        div()
+                                            .size(px(10.0))
+                                            .rounded(px(3.5))
+                                            .bg(hex(surf_rgb))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                div()
+                                                    .size(px(4.5))
+                                                    .rounded_full()
+                                                    .bg(hex(acc_rgb)),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(if active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(if active { pal.accent_fg } else { pal.text })
+                                    .child(label),
+                            ),
+                    );
+                }
+                div()
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .border_t_1()
+                    .border_color(pal.border)
+                    .flex()
+                    .flex_col()
+                    .gap(px(7.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .child(icon(IconKind::Sparkles, 14.0, pal.accent_fg))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.text)
+                                    .child(t(lang, "Signature Themes", "Signature Themes")),
+                            ),
+                    )
+                    .child(grid)
+            })
+            // 2c. Bố cục "Đảo nổi" (Floating Islands)
+            .child({
+                let st_fi = self.store.clone();
+                grouped_toggle_row(
+                    "set-floating-islands",
+                    IconKind::Sliders,
+                    t(lang, "Bố cục Đảo nổi (Floating Islands)", "Floating Islands layout"),
+                    t(
+                        lang,
+                        "Tách khung giao diện thành từng thẻ bo tròn nổi bật kiểu Arc / Raycast.",
+                        "Separate panels into elevated rounded cards inspired by Arc & Raycast.",
+                    ),
+                    cfg.floating_islands,
+                    false,
+                    true,
+                    pal,
+                    move |next, window, cx| {
+                        apply_shell_patch(
+                            &st_fi,
+                            json!({ "floating_islands": next }),
+                            Some(window),
+                            cx,
+                        );
+                    },
+                )
+            })
             // 3. Phông chữ giao diện dạng Dropdown popup nổi gọn gàng (cùng bề rộng với nút chọn, không đẩy bố cục)
             .child({
                 let font_choices: [(&'static str, &'static str); 3] = [

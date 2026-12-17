@@ -411,12 +411,13 @@ impl ChatPaneView {
         };
 
         // 1. Trạng thái trống (chưa chọn hội thoại)
+        let floating_islands = self.store.read(cx).shell_settings.floating_islands;
         let Some(tid) = active_tid else {
             let show_open_btn = {
                 let s = self.store.read(cx);
                 s.compact_layout || s.desktop_sidebar_collapsed
             };
-            return render_empty_pane(&self.store, show_open_btn, lang, pal);
+            return render_empty_pane(&self.store, show_open_btn, floating_islands, lang, pal);
         };
 
         let is_group = active_thread.as_ref().map(|x| x.group).unwrap_or(false);
@@ -1020,6 +1021,7 @@ impl ChatPaneView {
             .min_w(px(0.0))
             .h_full()
             .bg(pal.chat_bg)
+            .when(floating_islands, |el| el.rounded(px(13.0)))
             .flex()
             .flex_col()
             .drag_over::<ExternalPaths>(move |style, _, _, _| {
@@ -1389,6 +1391,7 @@ impl ChatPaneView {
             },
         ));
 
+        let floating_islands = self.store.read(cx).shell_settings.floating_islands;
         div()
             .id("chat-header")
             .h(px(58.0))
@@ -1396,6 +1399,7 @@ impl ChatPaneView {
             .flex_shrink_0()
             .px(px(14.0))
             .bg(pal.bg2)
+            .when(floating_islands, |el| el.rounded_t(px(13.0)))
             .border_b_1()
             .border_color(pal.line_soft)
             .flex()
@@ -2480,6 +2484,7 @@ fn header_action_btn(
 fn render_empty_pane(
     store: &Entity<AppStore>,
     compact_layout: bool,
+    floating_islands: bool,
     lang: Lang,
     pal: Palette,
 ) -> AnyElement {
@@ -2565,6 +2570,7 @@ fn render_empty_pane(
         .min_w(px(0.0))
         .h_full()
         .bg(pal.chat_bg)
+        .when(floating_islands, |el| el.rounded(px(13.0)))
         .flex()
         .flex_col()
         .items_center()

@@ -5457,7 +5457,7 @@ impl SidebarView {
 
 impl Render for SidebarView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (lang, pal, rail_tab, sync_prog, store_search, store_search_open, viewport, compact_layout, store_drawer_open) = {
+        let (lang, pal, rail_tab, sync_prog, store_search, store_search_open, viewport, compact_layout, store_drawer_open, floating_islands) = {
             let s = self.store.read(cx);
             (
                 s.lang(),
@@ -5469,6 +5469,7 @@ impl Render for SidebarView {
                 s.viewport,
                 s.compact_layout,
                 s.collapsed_drawer_open,
+                s.shell_settings.floating_islands,
             )
         };
 
@@ -5519,17 +5520,20 @@ impl Render for SidebarView {
         let effective_vw = if live_vw > 100.0 { live_vw } else { viewport.0 };
         let sidebar_w = compute_sidebar_width(compact_layout, effective_vw);
 
+        let island_round = floating_islands && !compact_layout && !store_drawer_open;
         let mut root = div()
             .id("main-sidebar")
             .w(px(sidebar_w))
             .h_full()
             .flex_shrink_0()
             .bg(pal.bg2)
-            .border_r_1()
-            .border_color(if compact_layout {
-                pal.border_strong
-            } else {
-                pal.line_soft
+            .when(island_round, |el| el.rounded_r(px(13.0)))
+            .when(!island_round, |el| {
+                el.border_r_1().border_color(if compact_layout {
+                    pal.border_strong
+                } else {
+                    pal.line_soft
+                })
             })
             .flex()
             .flex_col()

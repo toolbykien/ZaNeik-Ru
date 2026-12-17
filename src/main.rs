@@ -228,6 +228,7 @@ fn open_main_window(
         cx.new(|cx| Root::new(shell, window, cx))
     });
 
+    let store_opened = store.clone();
     cx.spawn(async move |cx: &mut AsyncApp| match open_task.await {
         Ok(handle) => {
             *main_win.borrow_mut() = Some(handle);
@@ -235,6 +236,8 @@ fn open_main_window(
             cx.update(|cx| {
                 cx.activate(true);
                 bring_app_window_to_foreground();
+                let th = store_opened.read(cx).shell_settings.theme.clone();
+                ui::theme::refresh_windows_titlebar(&th);
             });
         }
         Err(err) => {

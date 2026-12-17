@@ -3674,6 +3674,8 @@ impl Render for InfoPanelView {
 
         let live_vw = f32::from(window.viewport_size().width);
         let is_overlay = live_vw > 100.0 && live_vw < 1160.0;
+        let floating_islands = self.store.read(cx).shell_settings.floating_islands;
+        let island_round = floating_islands && !is_overlay;
         let info_w = if is_overlay {
             (live_vw - 64.0 - 44.0).clamp(260.0, 312.0)
         } else {
@@ -3685,11 +3687,13 @@ impl Render for InfoPanelView {
             .h_full()
             .flex_shrink_0()
             .bg(pal.bg2)
-            .border_l_1()
-            .border_color(if is_overlay {
-                pal.border_strong
-            } else {
-                pal.border
+            .when(island_round, |el| el.rounded(px(13.0)))
+            .when(!island_round, |el| {
+                el.border_l_1().border_color(if is_overlay {
+                    pal.border_strong
+                } else {
+                    pal.border
+                })
             })
             .flex()
             .flex_col()

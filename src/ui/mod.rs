@@ -1523,6 +1523,9 @@ impl Render for RootShell {
         let nav_sliding = (show_docked_nav && dock_p < 0.998) || (show_floating_nav && float_p < 0.998);
         let nav_visually_open = (show_docked_nav && dock_p > 0.5) || (show_floating_nav && float_p > 0.5);
 
+        let floating_islands =
+            self.store.read(cx).shell_settings.floating_islands && !is_compact;
+
         let mut body = div()
             .relative()
             .flex()
@@ -1530,17 +1533,31 @@ impl Render for RootShell {
             .flex_1()
             .min_h(px(0.0))
             .min_w(px(0.0))
-            .overflow_hidden();
+            .overflow_hidden()
+            .when(floating_islands, |el| {
+                el.p(px(8.0)).gap(px(8.0)).bg(pal.bg)
+            });
 
         if show_docked_nav {
             let nav_w = nav_panel_w * dock_p;
+            let dock_outer_w = if floating_islands {
+                nav_w + 2.0 * dock_p
+            } else {
+                nav_w
+            };
             let shift_x = -nav_panel_w * (1.0 - dock_p);
             let nav_docked = div()
                 .id("desktop-nav-docked")
-                .w(px(nav_w))
+                .w(px(dock_outer_w))
                 .h_full()
                 .flex_shrink_0()
                 .overflow_hidden()
+                .when(floating_islands, |el| {
+                    el.rounded(px(14.0))
+                        .border_1()
+                        .border_color(pal.border)
+                        .shadow_sm()
+                })
                 .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                     this.raw_nav_hovered = *hovered;
                     if this.droplet_dragging {
@@ -1593,7 +1610,8 @@ impl Render for RootShell {
             .flex_1()
             .min_w(px(0.0))
             .h_full()
-            .overflow_hidden();
+            .overflow_hidden()
+            .when(floating_islands, |el| el.gap(px(8.0)));
 
         if rail_tab == 1 {
             main_stage = main_stage.child(
@@ -1602,6 +1620,12 @@ impl Render for RootShell {
                     .min_w(px(0.0))
                     .h_full()
                     .overflow_hidden()
+                    .when(floating_islands, |el| {
+                        el.rounded(px(14.0))
+                            .border_1()
+                            .border_color(pal.border)
+                            .shadow_sm()
+                    })
                     .child(self.contacts.clone()),
             );
         } else {
@@ -1611,10 +1635,30 @@ impl Render for RootShell {
                     .min_w(px(0.0))
                     .h_full()
                     .overflow_hidden()
+                    .when(floating_islands, |el| {
+                        el.rounded(px(14.0))
+                            .border_1()
+                            .border_color(pal.border)
+                            .shadow_sm()
+                    })
                     .child(chat_el),
             );
             if with_info && !info_overlay {
-                main_stage = main_stage.child(info::render_info_panel(&self.info));
+                if floating_islands {
+                    main_stage = main_stage.child(
+                        div()
+                            .h_full()
+                            .flex_shrink_0()
+                            .rounded(px(14.0))
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(pal.border)
+                            .shadow_sm()
+                            .child(info::render_info_panel(&self.info)),
+                    );
+                } else {
+                    main_stage = main_stage.child(info::render_info_panel(&self.info));
+                }
             }
         }
 
@@ -1688,7 +1732,12 @@ impl Render for RootShell {
             );
             let drop_center_y =
                 sidebar_edge::droplet_center_y(self.droplet_y_ratio, geom.height, stage_h_f32);
-            let drop_left = nav_panel_w * nav_open_p;
+            let island_pad_x = if floating_islands && show_docked_nav {
+                10.0 * dock_p
+            } else {
+                0.0
+            };
+            let drop_left = nav_panel_w * nav_open_p + island_pad_x;
             let is_hover_mode = sidebar_reveal_mode == "hover";
             let use_primary_dye = drop_color_mode == "primary";
 

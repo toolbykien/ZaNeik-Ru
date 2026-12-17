@@ -2703,6 +2703,7 @@ impl Render for ComposerView {
             send_locked,
             group_members,
             reply_to,
+            floating_islands,
         ) = {
             let s = self.store.read(cx);
             let active_thread = s.active_thread();
@@ -2721,6 +2722,7 @@ impl Render for ComposerView {
                 s.is_active_group_send_locked(),
                 s.group_info.members.clone(),
                 s.reply_to.clone(),
+                s.shell_settings.floating_islands,
             )
         };
 
@@ -2737,6 +2739,7 @@ impl Render for ComposerView {
                 .pt(px(4.0))
                 .pb(px(12.0))
                 .bg(pal.chat_bg)
+                .when(floating_islands, |el| el.rounded_b(px(13.0)))
                 .child(
                     div()
                         .id("composer-locked-banner")
@@ -2810,6 +2813,7 @@ impl Render for ComposerView {
             .pt(px(4.0))
             .pb(px(12.0))
             .bg(pal.chat_bg)
+            .when(floating_islands, |el| el.rounded_b(px(13.0)))
             .capture_key_down(cx.listener(Self::handle_capture_key_down))
             // Chặn trực tiếp GPUI actions của `Textarea` ở pha capture (giống `list_popup.rs`
             // trong `gpui-component`) để ↑/↓ đổi người, Tab/Enter chọn người mà KHÔNG gửi nhầm tin nhắn!

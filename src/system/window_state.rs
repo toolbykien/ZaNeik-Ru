@@ -167,6 +167,8 @@ pub struct ShellSettings {
     pub sidebar_droplet_y_ratio: f32,
     /// Ghi nhớ trạng thái đang thu gọn thanh danh sách desktop.
     pub sidebar_collapsed: bool,
+    /// Bố cục "Đảo nổi" (Floating Islands kiểu Arc Browser / Raycast).
+    pub floating_islands: bool,
 }
 
 /// Trạng thái định dạng văn bản giàu `Aa` được lưu bền vững trong `shell-settings.json`.
@@ -233,6 +235,7 @@ impl Default for ShellSettings {
             sidebar_bubble_timer_bar: false,
             sidebar_droplet_y_ratio: 0.46,
             sidebar_collapsed: false,
+            floating_islands: true,
         }
     }
 }
@@ -272,7 +275,8 @@ impl ShellSettings {
                 | "allow_unencrypted_storage"
                 | "account_display_seen"
                 | "sidebar_collapsed"
-                | "sidebar_bubble_timer_bar" => {
+                | "sidebar_bubble_timer_bar"
+                | "floating_islands" => {
                     let Some(b) = v.as_bool() else { continue };
                     match k.as_str() {
                         "send_on_enter" => out.send_on_enter = b,
@@ -292,12 +296,24 @@ impl ShellSettings {
                         "account_display_seen" => out.account_display_seen = b,
                         "sidebar_collapsed" => out.sidebar_collapsed = b,
                         "sidebar_bubble_timer_bar" => out.sidebar_bubble_timer_bar = b,
+                        "floating_islands" => out.floating_islands = b,
                         _ => out.quick_reply_enabled = b,
                     }
                 }
                 "theme" => {
                     if let Some(s) = v.as_str() {
-                        if matches!(s, "dark" | "light" | "system") {
+                        if matches!(
+                            s,
+                            "dark"
+                                | "light"
+                                | "system"
+                                | "ocean"
+                                | "oled"
+                                | "catppuccin"
+                                | "nord"
+                                | "emerald"
+                                | "amethyst"
+                        ) {
                             out.theme = s.to_string();
                         }
                     }
@@ -542,7 +558,10 @@ pub fn save_window_state(dir: &Path, state: &WindowState) {
 impl ShellSettings {
     /// Chuẩn hoá mọi trường sau khi nạp từ `shell-settings.json` (chống file chỉnh tay/hỏng biên).
     pub fn sanitized(mut self) -> Self {
-        if !matches!(self.theme.as_str(), "dark" | "light" | "system") {
+        if !matches!(
+            self.theme.as_str(),
+            "dark" | "light" | "system" | "ocean" | "oled" | "catppuccin" | "nord" | "emerald" | "amethyst"
+        ) {
             self.theme = "dark".to_string();
         }
         if !matches!(self.lang.as_str(), "vi" | "en") {
@@ -1117,11 +1136,12 @@ mod tests {
             sidebar_bubble_timer_bar: false,
             sidebar_droplet_y_ratio: 0.46,
             sidebar_collapsed: true,
+            floating_islands: true,
         };
         let json = serde_json::to_string(&s).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         let obj = v.as_object().unwrap();
-        assert_eq!(obj.len(), 37);
+        assert_eq!(obj.len(), 38);
         assert_eq!(v["sidebar_bubble_timer_bar"], false);
         assert_eq!(v["primary_color"], "#eab308");
         assert_eq!(v["sidebar_reveal_mode"], "hover");

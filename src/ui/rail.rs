@@ -214,8 +214,10 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         has_update_notice,
         update_ready,
         update_version,
+        floating_islands,
     ) = {
         let s = store.read(cx);
+        let floating_islands = s.shell_settings.floating_islands;
         let pal = palette(&s.shell_settings.theme);
         let avatar = if s.me.avatar.is_empty() {
             s.qr_avatar.clone()
@@ -247,6 +249,7 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
             has_update_notice,
             update_ready,
             update_version,
+            floating_islands,
         )
     };
 
@@ -546,6 +549,7 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         .h_full()
         .flex_shrink_0()
         .bg(pal.rail)
+        .when(floating_islands, |el| el.rounded_l(px(13.0)))
         .border_r_1()
         .border_color(pal.line_soft)
         .flex()

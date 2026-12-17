@@ -431,6 +431,7 @@ impl ContactsPaneView {
     fn render_top_bar(&self, pal: Palette, lang: Lang, cx: &mut Context<Self>) -> AnyElement {
         let s = self.store.read(cx);
         let tab = s.contacts_tab;
+        let floating_islands = s.shell_settings.floating_islands;
         let query = crate::ui::sidebar::fold_vi_search(self.search_input.read(cx).value().trim());
         let only_online = self.only_online;
         let online_cnt = s.friends.iter().filter(|f| f.online).count();
@@ -641,6 +642,7 @@ impl ContactsPaneView {
             .gap(px(12.0))
             .px(px(20.0))
             .bg(pal.glass)
+            .when(floating_islands, |el| el.rounded_t(px(13.0)))
             .border_b_1()
             .border_color(pal.border)
             .child(
@@ -2347,9 +2349,14 @@ impl ContactsPaneView {
 
 impl Render for ContactsPaneView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (lang, theme, tab) = {
+        let (lang, theme, tab, floating_islands) = {
             let s = self.store.read(cx);
-            (s.lang(), s.shell_settings.theme.clone(), s.contacts_tab)
+            (
+                s.lang(),
+                s.shell_settings.theme.clone(),
+                s.contacts_tab,
+                s.shell_settings.floating_islands,
+            )
         };
         self.sync_placeholders(lang, window, cx);
         let pal = palette(&theme);
@@ -2375,6 +2382,7 @@ impl Render for ContactsPaneView {
             .flex()
             .flex_col()
             .bg(pal.chat_bg)
+            .when(floating_islands, |el| el.rounded(px(13.0)))
             .child(self.render_top_bar(pal, lang, cx))
             .child(body)
             .when_some(more_popup, |el, p| el.child(p))
