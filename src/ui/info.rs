@@ -1135,6 +1135,7 @@ impl InfoPanelView {
         downloading: &HashSet<String>,
         lang: Lang,
         pal: Palette,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let q = crate::ui::sidebar::fold_vi_search(self.archive_search_input.read(cx).value().trim());
@@ -1428,13 +1429,28 @@ impl InfoPanelView {
             }
         }
 
+        let live_vw = f32::from(window.viewport_size().width);
+        let is_overlay = live_vw > 100.0 && live_vw < 1160.0;
+        let floating_islands = self.store.read(cx).shell_settings.floating_islands;
+        let island_round = floating_islands && !is_overlay;
+        let info_w = if is_overlay {
+            (live_vw - 64.0 - 44.0).clamp(260.0, 312.0)
+        } else {
+            300.0
+        };
         div()
-            .w(px(300.0))
+            .w(px(info_w))
             .h_full()
             .flex_shrink_0()
             .bg(pal.bg2)
-            .border_l_1()
-            .border_color(pal.border)
+            .when(island_round, |el| el.rounded(px(13.0)))
+            .when(!island_round, |el| {
+                el.border_l_1().border_color(if is_overlay {
+                    pal.border_strong
+                } else {
+                    pal.border
+                })
+            })
             .flex()
             .flex_col()
             .child(header)
@@ -1605,6 +1621,7 @@ impl Render for InfoPanelView {
                 &downloading_files,
                 lang,
                 pal,
+                window,
                 cx,
             );
         }
@@ -5422,10 +5439,19 @@ pub fn render_group_card(
             admin_ids: s.group_info.admin_ids.clone(),
             settings: s.group_info.settings.clone(),
             member_avatars: s.group_info.member_avatars.clone(),
-            members: if s.group_popup_members {
-                s.group_info.members.clone()
-            } else {
-                s.group_info.members.iter().take(5).cloned().collect()
+            members: {
+                let mut v: Vec<api::GroupMember> = if s.group_popup_members {
+                    s.group_info.members.clone()
+                } else {
+                    s.group_info.members.iter().take(5).cloned().collect()
+                };
+                // Bản sao chỉ để hiển thị.
+                for m in &mut v {
+                    if let Some(al) = s.alias_of(&m.uid, &m.global) {
+                        m.name = al.to_string();
+                    }
+                }
+                v
             },
         };
         let media = api::Media {

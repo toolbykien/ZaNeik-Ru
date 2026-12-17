@@ -44,7 +44,7 @@ Không Electron · Không WebView · Nhẹ RAM · Một tệp thực thi gốc c
 - **Kiểm soát trạng thái hiển thị:** Chặn gửi trạng thái *Đang soạn tin*, *Đã nhận*, *Đã xem*.
 - **Thông báo thông minh:** Tự động tắt âm báo khi cửa sổ đang mở và bạn đang xem đúng hội thoại có tin nhắn mới; vẫn phát tiếng khi ở hội thoại khác hoặc khi cửa sổ đang ẩn/thu nhỏ.
 - **Lưu tin nhắn đã thu hồi:** Giữ lại nội dung tin nhắn bị thu hồi và thùng rác ngay trên thanh điều hướng.
-- **Khóa ứng dụng & Ẩn hội thoại:** Bảo vệ bằng **mã PIN 6 chữ số (Argon2id)**, mở khóa nhanh trực tiếp từ ô tìm kiếm.
+- **Khóa ứng dụng & Ẩn hội thoại:** Bảo vệ ứng dụng bằng **mã PIN 4, 6 hoặc 8 chữ số (Argon2id)** kèm khung chấm tự mở rộng và xác thực hệ điều hành; hỗ trợ ẩn hội thoại bằng mã PIN mở nhanh trực tiếp từ ô tìm kiếm.
 - **Mã hóa cục bộ AES-256:** Toàn bộ cơ sở dữ liệu được mã hóa bằng **SQLCipher AES-256**, khóa chủ lưu an toàn trong **OS Keyring** (Windows Credential Manager / Apple Keychain / Linux Secret Service), hỗ trợ tìm kiếm ngoại tuyến **FTS5 tiếng Việt không dấu < 50 ms**.
 
 ### Tiện ích thực tế & Tự động cập nhật

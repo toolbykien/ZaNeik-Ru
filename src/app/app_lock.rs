@@ -8,7 +8,21 @@ use serde::{Deserialize, Serialize};
 use zalo_app::vault;
 
 pub const INTERVALS: [u8; 4] = [1, 5, 15, 30];
-pub const DIGITS: usize = 6;
+/// Độ dài PIN hợp lệ.
+pub const PIN_LENGTHS: [usize; 3] = [4, 6, 8];
+pub const MAX_PIN: usize = 8;
+
+pub fn pin_complete(len: usize) -> bool {
+    PIN_LENGTHS.contains(&len)
+}
+
+/// Khung chấm: 4; tới số thứ 5 mở rộng 6; tới số thứ 7 mở rộng 8.
+pub fn pin_frame(len: usize) -> usize {
+    PIN_LENGTHS
+        .into_iter()
+        .find(|&n| len <= n)
+        .unwrap_or(MAX_PIN)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdleTimer {
@@ -107,7 +121,7 @@ pub fn save_timer(timer: IdleTimer) -> Result<(), ()> {
 }
 
 fn valid_pin(pin: &str) -> bool {
-    pin.len() == DIGITS && pin.bytes().all(|b| b.is_ascii_digit())
+    pin_complete(pin.len()) && pin.bytes().all(|b| b.is_ascii_digit())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -163,6 +177,7 @@ pub struct AppLock {
     pub input: String,
     first: String,
     pub error: Option<LockError>,
+    pub max_shake_seq: usize,
     pub boot_pending: bool,
     pub closed: bool,
     failures: u8,
@@ -180,6 +195,7 @@ impl Default for AppLock {
             input: String::new(),
             first: String::new(),
             error: None,
+            max_shake_seq: 0,
             boot_pending: true,
             closed: false,
             failures: 0,
@@ -200,6 +216,7 @@ impl AppLock {
     pub fn enter(&mut self, mode: Mode) {
         self.mode = mode;
         self.error = None;
+        self.max_shake_seq = 0;
         self.first.clear();
         self.input.clear();
         self.last_input = Instant::now();
@@ -270,6 +287,7 @@ impl AppLock {
         self.closed = false;
         self.input.clear();
         self.error = None;
+        self.max_shake_seq = 0;
         true
     }
 
@@ -280,7 +298,9 @@ impl AppLock {
         {
             return None;
         }
-        if !matches!(self.mode, Mode::Loading | Mode::Unavailable) && self.input.len() != DIGITS {
+        if !matches!(self.mode, Mode::Loading | Mode::Unavailable)
+            && !pin_complete(self.input.len())
+        {
             return None;
         }
         let input = std::mem::take(&mut self.input);
@@ -443,6 +463,46 @@ mod tests {
     }
 
     #[test]
+    fn pin_lengths_are_4_6_8_and_frame_expands() {
+        let frames: Vec<usize> = (0..=8).map(pin_frame).collect();
+        assert_eq!(frames, [4, 4, 4, 4, 4, 6, 6, 8, 8]);
+        for (pin, ok) in [
+            ("1234", true),
+            ("123456", true),
+            ("12345678", true),
+            ("123", false),
+            ("12345", false),
+            ("1234567", false),
+            ("123456789", false),
+        ] {
+            assert_eq!(valid_pin(pin), ok, "{pin}");
+        }
+        for pin in ["1234", "12345678"] {
+            let path = test_path();
+            assert!(matches!(
+                perform(&path, Mode::Confirm, pin),
+                Ok(Outcome::Ready(Some(_)))
+            ));
+            assert!(matches!(
+                perform(&path, Mode::Unlock, pin),
+                Ok(Outcome::Ready(Some(_)))
+            ));
+            assert!(matches!(
+                perform(&path, Mode::Disable, pin),
+                Ok(Outcome::Ready(None))
+            ));
+            fs::remove_dir(path.parent().unwrap()).unwrap();
+        }
+        let mut lock = AppLock::default();
+        lock.finish(Outcome::Ready(None));
+        lock.enter(Mode::Create);
+        lock.input = "12345".into();
+        assert!(lock.begin().is_none() && lock.mode == Mode::Create);
+        lock.input = "12345678".into();
+        assert!(lock.begin().is_none() && lock.mode == Mode::Confirm);
+    }
+
+    #[test]
     fn timer_changes_preserve_pin_and_legacy_intervals() {
         let path = test_path();
         let cfg = Config::create(&path, "012345").unwrap();
@@ -538,7 +598,7 @@ mod tests {
     #[test]
     fn reject_broken_storage_and_invalid_setup() {
         let path = test_path();
-        for bad in ["", "12345", "12345a", " 12345", "1234567"] {
+        for bad in ["", "12345", "12345a", " 12345", "1234567", "123456789"] {
             assert!(perform(&path, Mode::Confirm, bad).is_err());
         }
         assert!(Config::update_timer(&path, IdleTimer::default()).is_err());

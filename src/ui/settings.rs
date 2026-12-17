@@ -2264,32 +2264,35 @@ impl SettingsModalView {
                     ),
                 ],
             ))
-            // 2b. Bộ "Signature Themes" có cá tính riêng
+            // 2b. Bộ "Signature Themes" thu gọn chỉ còn biểu tượng màu (hover hiện tên qua Tooltip)
             .child({
-                let mut grid = div()
-                    .w_full()
+                let mut swatches = div()
                     .flex()
-                    .flex_wrap()
-                    .gap(px(8.0));
+                    .items_center()
+                    .gap(px(7.0))
+                    .flex_shrink_0();
                 for &(tid, vi_name, en_name, bg_rgb, surf_rgb, acc_rgb) in super::theme::SIGNATURE_THEMES {
                     let active = cur_theme == tid;
                     let st_sig = self.store.clone();
-                    let label = t(lang, vi_name, en_name);
+                    let label: SharedString = t(lang, vi_name, en_name).into();
                     let id_str = SharedString::from(format!("set-sig-theme-{tid}"));
-                    grid = grid.child(
+                    swatches = swatches.child(
                         div()
                             .id(id_str)
-                            .px(px(10.0))
-                            .py(px(7.0))
+                            .size(px(32.0))
                             .rounded(px(10.0))
                             .bg(if active { pal.accent_soft } else { pal.surface2 })
-                            .border_1()
+                            .border_2()
                             .border_color(if active { pal.accent } else { pal.border })
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
+                            .justify_center()
                             .cursor_pointer()
-                            .hover(|s| s.bg(pal.surface3))
+                            .hover(move |s| {
+                                s.bg(pal.surface3)
+                                    .border_color(if active { pal.accent } else { pal.border_strong })
+                            })
+                            .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
                             .on_click(move |_, window, cx| {
                                 apply_shell_patch(
                                     &st_sig,
@@ -2310,7 +2313,7 @@ impl SettingsModalView {
                                     .justify_center()
                                     .child(
                                         div()
-                                            .size(px(10.0))
+                                            .size(px(11.0))
                                             .rounded(px(3.5))
                                             .bg(hex(surf_rgb))
                                             .flex()
@@ -2318,22 +2321,11 @@ impl SettingsModalView {
                                             .justify_center()
                                             .child(
                                                 div()
-                                                    .size(px(4.5))
+                                                    .size(px(5.0))
                                                     .rounded_full()
                                                     .bg(hex(acc_rgb)),
                                             ),
                                     ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .font_weight(if active {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    })
-                                    .text_color(if active { pal.accent_fg } else { pal.text })
-                                    .child(label),
                             ),
                     );
                 }
@@ -2344,23 +2336,24 @@ impl SettingsModalView {
                     .border_t_1()
                     .border_color(pal.border)
                     .flex()
-                    .flex_col()
-                    .gap(px(7.0))
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(7.0))
-                            .child(icon(IconKind::Sparkles, 14.0, pal.accent_fg))
+                            .gap(px(8.0))
+                            .child(icon(IconKind::Sparkles, 15.0, pal.accent_fg))
                             .child(
                                 div()
-                                    .text_size(px(12.5))
+                                    .text_size(px(13.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(pal.text)
                                     .child(t(lang, "Signature Themes", "Signature Themes")),
                             ),
                     )
-                    .child(grid)
+                    .child(swatches)
             })
             // 2c. Bố cục "Đảo nổi" (Floating Islands)
             .child({
@@ -3585,14 +3578,14 @@ impl SettingsModalView {
             let desc = if enabled {
                 t(
                     lang,
-                    "Ứng dụng khoá bằng mã PIN 6 số khi mở lại hoặc sau thời gian nhàn rỗi.",
-                    "Locks with a 6-digit PIN on reopen or after inactivity.",
+                    "Ứng dụng khoá bằng mã PIN (4, 6 hoặc 8 số) khi mở lại hoặc sau thời gian nhàn rỗi.",
+                    "Locks with a 4, 6, or 8-digit PIN on reopen or after inactivity.",
                 )
             } else {
                 t(
                     lang,
-                    "Bảo vệ ZaNeik bằng mã PIN 6 số, lưu cục bộ trên thiết bị này.",
-                    "Protect ZaNeik with a 6-digit PIN stored locally on this device.",
+                    "Bảo vệ ZaNeik bằng mã PIN 4, 6 hoặc 8 số, lưu cục bộ trên thiết bị này.",
+                    "Protect ZaNeik with a 4, 6, or 8-digit PIN stored locally on this device.",
                 )
             };
             let icon_badge = |kind: IconKind, size: f32| {
@@ -3804,8 +3797,8 @@ impl SettingsModalView {
             } else {
                 t(
                     lang,
-                    "Nhấn Ctrl+L để tạo PIN 6 số nhanh",
-                    "Press Ctrl+L to set up a 6-digit PIN quickly",
+                    "Nhấn Ctrl+L để tạo PIN nhanh",
+                    "Press Ctrl+L to set up a PIN quickly",
                 )
             };
             card = card.child(

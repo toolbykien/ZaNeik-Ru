@@ -5082,6 +5082,11 @@ pub async fn user_profile(uid: &str) -> Result<UserProfileDetail, String> {
     core().user_profile(uid).await.map(|v| user_profile_from(&v))
 }
 
+/// Map uid -> alias; có thể chạm đĩa, gọi trong `spawn_bg`.
+pub fn user_aliases() -> HashMap<String, String> {
+    core().cached_aliases_for_session()
+}
+
 pub async fn friends_list() -> Result<Vec<FriendItem>, String> {
     friends_list_refresh(false).await
 }

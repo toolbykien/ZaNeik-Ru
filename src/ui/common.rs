@@ -441,7 +441,8 @@ pub fn split_mentions(
     let mut out = Vec::new();
     let mut plain_start = 0usize;
     let mut scan = 0usize;
-    while let Some(rel) = text[scan..].find('@') {
+    let plain = crate::message_code::prose(text);
+    while let Some(rel) = plain[scan..].find('@') {
         let at_idx = scan + rel;
         if !is_mention_boundary_before(text, at_idx) {
             scan = at_idx + 1;
@@ -518,6 +519,18 @@ pub fn resolve_person_identity(
     if !key.is_empty() && key == store.my_uid.as_str() {
         take_name(&mut name, &store.me.name);
         take_av(&mut avatar, &store.me.avatar);
+    }
+    // Alias thắng mọi nguồn tên gốc.
+    let alias = store.alias_of(key, "").or_else(|| {
+        store
+            .group_info
+            .members
+            .iter()
+            .find(|m| m.uid == key || m.global == key)
+            .and_then(|m| store.alias_of(&m.uid, &m.global))
+    });
+    if let Some(al) = alias {
+        take_name(&mut name, al);
     }
     // Ưu tiên tên gợi nhớ (alias) đã hợp nhất trên `store.threads` / `store.friends`
     // trước các nguồn tên gốc (`extra`, `cached_user_mini`, `group_info.members`).

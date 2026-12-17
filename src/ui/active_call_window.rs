@@ -1382,6 +1382,7 @@ impl ActiveCallWindowView {
                         .child(
                             img(ImageSource::Render(lf.image.clone()))
                                 .size_full()
+                                .rounded(px(10.0))
                                 .object_fit(ObjectFit::Cover),
                         )
                         .child(
@@ -1643,6 +1644,7 @@ impl ActiveCallWindowView {
                                 .child(
                                     img(ImageSource::Render(bg_blur.clone()))
                                         .size_full()
+                                        .rounded(px(12.0))
                                         .object_fit(ObjectFit::Cover),
                                 ),
                         )
@@ -1659,6 +1661,7 @@ impl ActiveCallWindowView {
                 tile = tile.child(
                     img(ImageSource::Render(frame.image.clone()))
                         .size_full()
+                        .rounded(px(12.0))
                         .object_fit(ObjectFit::Contain),
                 );
             } else {

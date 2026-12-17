@@ -603,6 +603,7 @@ fn compute_mention_candidates(
     draft: &str,
     is_group: bool,
     group_members: &[api::GroupMember],
+    aliases: &std::collections::HashMap<String, String>,
 ) -> Option<(usize, String, bool, Vec<api::GroupMember>)> {
     if !is_group {
         return None;
@@ -615,31 +616,36 @@ fn compute_mention_candidates(
         || "mọi người".contains(&ql)
         || (!q_ascii.is_empty() && "moi nguoi".contains(&q_ascii));
 
+    // Khớp theo tên gốc hoặc alias; văn bản chèn luôn là tên gốc.
+    let alias_of = |m: &api::GroupMember| crate::app::store::alias_lookup(aliases, &m.uid, &m.global);
+    let matches = |s: &str| {
+        s.to_lowercase().contains(&ql) || (!q_ascii.is_empty() && fold_vi_ascii(s).contains(&q_ascii))
+    };
     let mut list: Vec<api::GroupMember> = group_members
         .iter()
         .filter(|m| !m.name.is_empty())
-        .filter(|m| {
-            ql.is_empty()
-                || m.name.to_lowercase().contains(&ql)
-                || (!q_ascii.is_empty() && fold_vi_ascii(&m.name).contains(&q_ascii))
-        })
+        .filter(|m| ql.is_empty() || matches(&m.name) || alias_of(m).is_some_and(matches))
         .cloned()
         .collect();
     // Ưu tiên tên bắt đầu bằng từ khoá lên đầu danh sách để bấm Tab/Enter chọn ngay kết quả sát nhất.
     if !ql.is_empty() {
-        list.sort_by_key(|m| {
-            let nl = m.name.to_lowercase();
-            let na = fold_vi_ascii(&m.name);
+        let rank = |s: &str| -> u8 {
+            let nl = s.to_lowercase();
+            let na = fold_vi_ascii(s);
             let starts = nl.starts_with(&ql) || (!q_ascii.is_empty() && na.starts_with(&q_ascii));
             let word_starts = nl.split_whitespace().any(|w| w.starts_with(&ql))
                 || (!q_ascii.is_empty() && na.split_whitespace().any(|w| w.starts_with(&q_ascii)));
             if starts {
-                0u8
+                0
             } else if word_starts {
-                1u8
+                1
             } else {
-                2u8
+                2
             }
+        };
+        list.sort_by_key(|m| {
+            let r = rank(&m.name);
+            alias_of(m).map_or(r, |a| r.min(rank(a)))
         });
     }
     list.truncate(7);
@@ -713,7 +719,8 @@ fn sync_composer_emoji_tokens(input: &Entity<TextareaState>, cx: &mut App) {
         }
         let text = ed.value().to_string();
         let sel = ed.selected_range();
-        let spans = filter_spans_splitting_selection(api::find_composer_emoji_spans(&text), sel);
+        let plain = crate::message_code::prose(&text);
+        let spans = filter_spans_splitting_selection(api::find_composer_emoji_spans(&plain), sel);
         let mut content = InputContent::new(text.clone());
         for (range, pos) in spans {
             if let Some(tok_text) = text.get(range.clone()) {
@@ -958,12 +965,13 @@ impl ComposerView {
         cx: &App,
     ) -> Option<(String, usize, String, bool, Vec<api::GroupMember>)> {
         let draft = self.draft_input.read(cx).value().to_string();
-        let (is_group, members) = {
+        let (is_group, members, aliases) = {
             let s = self.store.read(cx);
             let grp = s.active_thread().map(|t| t.group).unwrap_or(false);
-            (grp, s.group_info.members.clone())
+            (grp, s.group_info.members.clone(), s.user_aliases.clone())
         };
-        let (at, q, include_all, list) = compute_mention_candidates(&draft, is_group, &members)?;
+        let (at, q, include_all, list) =
+            compute_mention_candidates(&draft, is_group, &members, &aliases)?;
         if self.mention_dismissed_at == Some(at) {
             return None;
         }
@@ -1122,6 +1130,26 @@ impl ComposerView {
         });
         sync_editor_decorations(&self.store, &self.draft_input, cx);
         cx.notify();
+    }
+
+    fn toggle_code(
+        store: &Entity<AppStore>,
+        input: &Entity<TextareaState>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if store.read(cx).is_active_group_send_locked() || input.read(cx).is_composing() {
+            return;
+        }
+        input.update(cx, |ed, cx| {
+            let text = ed.value();
+            let sel = ed.selected_range();
+            let (range, replacement, selection) = crate::message_code::toggle(&text, sel);
+            ed.set_selected_range(range, cx);
+            ed.replace(replacement, window, cx);
+            ed.set_selected_range(selection, cx);
+            ed.focus(window, cx);
+        });
     }
 
     fn apply_fmt_op(
@@ -1346,6 +1374,15 @@ impl ComposerView {
                 cx.stop_propagation();
                 return;
             }
+        }
+
+        if ctrl && mods.shift && !mods.alt && key.eq_ignore_ascii_case("m") {
+            window.prevent_default();
+            cx.stop_propagation();
+            if !ev.is_held {
+                Self::toggle_code(&self.store, &self.draft_input, window, cx);
+            }
+            return;
         }
 
         if ctrl && !mods.alt && !mods.shift {
@@ -1741,6 +1778,12 @@ impl ComposerView {
             let item_pos = idx + usize::from(include_all);
             let is_sel = selected_idx == item_pos;
             let mname = m.name.clone();
+            // Alias chỉ cho nhãn; `next_draft` giữ tên gốc.
+            let label = self
+                .store
+                .read(cx)
+                .alias_of(&m.uid, &m.global)
+                .map_or_else(|| m.name.clone(), str::to_string);
             let next_draft = format!("{base}@{mname} ");
             let mut row = div()
                 .id(SharedString::from(format!("mn-{idx}-{}", m.uid)))
@@ -1772,7 +1815,7 @@ impl ComposerView {
                 .child(render_avatar(
                     &self.store,
                     &m.avatar,
-                    &m.name,
+                    &label,
                     24.0,
                     false,
                     pal,
@@ -1786,7 +1829,7 @@ impl ComposerView {
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(pal.text)
                         .truncate()
-                        .child(m.name.clone()),
+                        .child(label.clone()),
                 );
 
             if m.admin {
@@ -2173,6 +2216,8 @@ impl ComposerView {
         let st_l1 = self.store.clone();
         let st_l2 = self.store.clone();
         let st_clr = self.store.clone();
+        let st_code = self.store.clone();
+        let in_code = self.draft_input.clone();
         let in_b = self.draft_input.clone();
         let in_i = self.draft_input.clone();
         let in_u = self.draft_input.clone();
@@ -2281,6 +2326,21 @@ impl ComposerView {
                     .child("S")
                     .into_any_element(),
                 Box::new(move |_, cx| Self::apply_fmt_op(&st_s, &in_s, FmtOp::ToggleStrike, cx)),
+            ))
+            .child(fmt_btn(
+                "fmt-code",
+                t(
+                    lang,
+                    "Mã nguồn (Ctrl+Shift+M). Chọn nhiều dòng để tạo khối mã.",
+                    "Code (Ctrl+Shift+M). Select multiple lines for a code block.",
+                ),
+                false,
+                div()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("</>")
+                    .into_any_element(),
+                Box::new(move |window, cx| Self::toggle_code(&st_code, &in_code, window, cx)),
             ))
             .child(sep())
             // Cỡ chữ định dạng văn bản: Nhỏ `A-` (`f_13`) / Lớn `A+` (`f_18`)
@@ -2772,7 +2832,9 @@ impl Render for ComposerView {
         }
         let can_send = !draft.trim().is_empty() || !pending_att.is_empty();
 
-        let mention_ctx = compute_mention_candidates(&draft, is_group, &group_members);
+        let mention_aliases = self.store.read(cx).user_aliases.clone();
+        let mention_ctx =
+            compute_mention_candidates(&draft, is_group, &group_members, &mention_aliases);
         if let Some((at_pos, ref q, include_all, ref list)) = mention_ctx {
             let query_key = format!("{at_pos}:{q}");
             if self.mention_last_query != query_key {
@@ -3040,7 +3102,9 @@ impl Render for ComposerView {
                 }
                 // Chế độ Rich Text (`Aa`): giữ nguyên định dạng từ nguồn ngoài (HTML hoặc Markdown)
                 // thay vì dán chữ thuần làm mất in đậm/nghiêng/gạch chân/màu/danh sách.
-                if store_paste.read(cx).composer_fmt_open {
+                if store_paste.read(cx).composer_fmt_open
+                    && !plain_opt.as_deref().is_some_and(|v| !crate::message_code::spans(v).is_empty())
+                {
                     let parsed = crate::app::read_clipboard_html()
                         .and_then(|html| crate::app::types::parse_html_to_rich_paste(&html))
                         .or_else(|| {

@@ -21,6 +21,15 @@ pub const GROUP_INFO_CACHE_CAP: usize = 64;
 pub const POLL_CACHE_CAP: usize = 256;
 pub const NOTIFS_READ_IDS_CAP: usize = 2048;
 
+/// Tra alias theo `uid` rồi `global`.
+pub fn alias_lookup<'a>(map: &'a HashMap<String, String>, uid: &str, global: &str) -> Option<&'a str> {
+    [uid, global]
+        .into_iter()
+        .map(str::trim)
+        .filter(|k| !k.is_empty() && *k != "0")
+        .find_map(|k| map.get(k).map(|a| a.trim()).filter(|a| !a.is_empty()))
+}
+
 pub struct AppStore {
     pub app_lock: super::app_lock::AppLock,
     // --- Đăng nhập / Phiên ---
@@ -40,6 +49,8 @@ pub struct AppStore {
 
     // --- Hội thoại & Tin nhắn ---
     pub threads: Vec<api::Thread>,
+    /// Mốc tin đã xoá trong phiên, tránh khôi phục preview từ bản đồng bộ cũ.
+    cleared_thread_ts: HashMap<String, i64>,
     pub active: Option<String>,
     pub messages: Vec<api::Message>,
     pub messages_rev: u64,
@@ -229,6 +240,8 @@ pub struct AppStore {
     // --- Danh bạ, Lời mời kết bạn, Bình chọn, Thông báo, Tin ẩn ---
     pub contacts_tab: usize,
     pub friends: Vec<api::FriendItem>,
+    /// uid -> alias riêng, chỉ để hiển thị.
+    pub user_aliases: std::sync::Arc<HashMap<String, String>>,
     pub friends_loading: bool,
     pub incoming_reqs: Vec<api::FriendRequest>,
     pub sent_reqs: Vec<api::FriendRequest>,
@@ -278,6 +291,42 @@ pub struct AppStore {
 
 impl EventEmitter<AppEvent> for AppStore {}
 
+/// Kiểm tra chuỗi lỗi có phải lỗi mất mạng / DNS / không kết nối được máy chủ hay không.
+pub fn is_network_error(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    low.contains("error sending request for url")
+        || low.contains("dns error")
+        || low.contains("failed to lookup address")
+        || low.contains("no such host")
+        || low.contains("network is unreachable")
+        || low.contains("connection refused")
+        || low.contains("connection reset")
+        || low.contains("timed out")
+        || low.contains("os error 11001")
+        || low.contains("os error 10051")
+        || low.contains("os error 10060")
+        || low.contains("os error 10065")
+}
+
+/// Làm gọn thông báo lỗi trước khi hiển thị toast: không lộ URL thô hay `params=...` ra giao diện.
+fn sanitize_toast_message(msg: String, error: bool, lang: crate::i18n::Lang) -> String {
+    if !error {
+        return msg;
+    }
+    if is_network_error(&msg) {
+        return crate::i18n::t(
+            lang,
+            "Không có kết nối Internet. Vui lòng kiểm tra lại mạng.",
+            "No internet connection. Please check your network.",
+        )
+        .to_string();
+    }
+    if let Some(pos) = msg.find(" for url (http") {
+        return msg[..pos].trim().to_string();
+    }
+    msg
+}
+
 impl AppStore {
     #[inline]
     pub fn bump_messages_rev(&mut self) {
@@ -314,6 +363,7 @@ impl AppStore {
             qr_avatar: String::new(),
             qr_auto_retries: 0,
             threads: Vec::new(),
+            cleared_thread_ts: HashMap::new(),
             active: None,
             messages: Vec::new(),
             messages_rev: 0,
@@ -486,6 +536,7 @@ impl AppStore {
             pending_liquid_cues: Vec::new(),
             contacts_tab: 0,
             friends: Vec::new(),
+            user_aliases: std::sync::Arc::default(),
             friends_loading: false,
             incoming_reqs: Vec::new(),
             sent_reqs: Vec::new(),
@@ -805,6 +856,39 @@ impl AppStore {
         }
     }
 
+    /// Alias của thành viên (uid rồi global).
+    pub fn alias_of(&self, uid: &str, global: &str) -> Option<&str> {
+        alias_lookup(&self.user_aliases, uid, global)
+    }
+
+    /// Thay cả map; trả `true` nếu có đổi.
+    pub fn set_user_aliases(&mut self, map: HashMap<String, String>) -> bool {
+        if *self.user_aliases == map {
+            return false;
+        }
+        self.user_aliases = std::sync::Arc::new(map);
+        true
+    }
+
+    /// Vá một mục; alias rỗng là xoá.
+    pub fn patch_user_alias(&mut self, uid: &str, alias: &str) -> bool {
+        let uid = uid.trim();
+        if uid.is_empty() {
+            return false;
+        }
+        let alias = alias.trim();
+        if self.user_aliases.get(uid).map(|a| a.trim()).unwrap_or("") == alias {
+            return false;
+        }
+        let map = std::sync::Arc::make_mut(&mut self.user_aliases);
+        if alias.is_empty() {
+            map.remove(uid);
+        } else {
+            map.insert(uid.to_string(), alias.to_string());
+        }
+        true
+    }
+
     /// Trả về `true` nếu hội thoại nhóm `tid` đã bật khoá gửi tin nhắn (`lockSendMsg`)
     /// và tài khoản hiện tại không phải trưởng/phó nhóm.
     pub fn is_group_send_locked(&self, tid: &str) -> bool {
@@ -934,6 +1018,7 @@ impl AppStore {
         self.pin_matched_tids.clear();
 
         self.threads.clear();
+        self.cleared_thread_ts.clear();
         self.active = None;
         self.messages.clear();
         self.loading_threads = false;
@@ -1051,6 +1136,7 @@ impl AppStore {
         self.gif_items.clear();
 
         self.friends.clear();
+        self.user_aliases = std::sync::Arc::default();
         self.friends_loading = false;
         self.incoming_reqs.clear();
         self.sent_reqs.clear();
@@ -1335,6 +1421,57 @@ impl AppStore {
         changed
     }
 
+    fn clear_thread_preview(t: &mut api::Thread) {
+        t.last.clear();
+        t.last_ts = 0;
+        t.last_mine = false;
+        t.last_sender.clear();
+        t.last_reaction = None;
+        t.has_my_msg = false;
+        t.unread = 0;
+    }
+
+    pub fn apply_deleted_history(&mut self, tid: &str, through_ts: i64) {
+        let thread = self.threads.iter_mut().find(|t| t.id == tid);
+        // Giữ tin mới đến trong lúc chờ deleteconver.
+        let has_newer = thread.as_ref().is_some_and(|t| t.last_ts > through_ts);
+        if !has_newer {
+            if let Some(t) = thread {
+                Self::clear_thread_preview(t);
+            }
+            let ts = self.cleared_thread_ts.entry(tid.to_string()).or_default();
+            *ts = (*ts).max(through_ts);
+            self.unread_mentions.remove(tid);
+            self.dismiss_peek_bubble(tid, false);
+        }
+        if self.active.as_deref() == Some(tid) {
+            self.chat_seq = self.chat_seq.wrapping_add(1);
+            self.loading_chat = false;
+            if has_newer {
+                self.messages.retain(|m| m.ts > through_ts);
+            } else {
+                self.active = None;
+                self.messages.clear();
+            }
+            self.bump_messages_rev();
+        }
+    }
+
+    pub fn filter_deleted_previews(&mut self, threads: &mut [api::Thread]) {
+        if self.cleared_thread_ts.is_empty() {
+            return;
+        }
+        for t in threads {
+            if let Some(&ts) = self.cleared_thread_ts.get(&t.id) {
+                if t.last_ts > ts {
+                    self.cleared_thread_ts.remove(&t.id);
+                } else {
+                    Self::clear_thread_preview(t);
+                }
+            }
+        }
+    }
+
     pub fn sync_unread_badge(&self) {
         system::SystemManager::set_unread(self.unread_total());
     }
@@ -1409,7 +1546,8 @@ impl AppStore {
     }
 
     pub fn show_toast(&mut self, msg: impl Into<String>, error: bool, cx: &mut Context<Self>) {
-        self.toast = msg.into();
+        let lang = self.lang();
+        self.toast = sanitize_toast_message(msg.into(), error, lang);
         self.toast_error = error;
         self.toast_seq = self.toast_seq.wrapping_add(1);
         let started = self.toast_seq;
@@ -1909,5 +2047,40 @@ mod draft_tests {
         assert!(text_mentions_me("@Nguyễn Quang Tâm trả lời nhé", "Nguyễn Quang Tâm", true));
         assert!(!text_mentions_me("mail@all.com là email", "Tâm", true));
         assert!(!text_mentions_me("test@nguyễn quang tâm", "Nguyễn Quang Tâm", true));
+    }
+}
+
+#[cfg(test)]
+mod alias_tests {
+    use super::*;
+
+    #[test]
+    fn alias_of_matches_uid_then_global_and_ignores_blank() {
+        let mut s = AppStore::new();
+        s.patch_user_alias("u1", "  Sếp  ");
+        s.patch_user_alias("g2", "Bạn thân");
+        s.patch_user_alias("u3", "   ");
+        assert_eq!(s.alias_of("u1", ""), Some("Sếp"));
+        assert_eq!(s.alias_of("u2", "g2"), Some("Bạn thân"));
+        assert_eq!(s.alias_of("u1", "g2"), Some("Sếp"));
+        assert_eq!(s.alias_of("u3", ""), None);
+        assert_eq!(s.alias_of("", "0"), None);
+        assert_eq!(s.alias_of("nobody", ""), None);
+        s.patch_user_alias("u1", "");
+        assert_eq!(s.alias_of("u1", ""), None);
+        assert!(!s.set_user_aliases(HashMap::from([("g2".into(), "Bạn thân".into())])));
+    }
+
+    #[test]
+    fn sanitize_toast_hides_raw_reqwest_url_and_params_when_offline() {
+        let raw = "zalo api error: pc api /api/social/friend/getfriends: error sending request for url (https://tt-profile-wpa.chat.zalo.me/api/social/friend/getfriends?zpw_ver=690&params=SECRET)".to_string();
+        assert!(is_network_error(&raw));
+        let clean_vi = sanitize_toast_message(raw.clone(), true, crate::i18n::Lang::Vi);
+        assert!(!clean_vi.contains("http"));
+        assert!(!clean_vi.contains("params="));
+        assert!(clean_vi.contains("Internet"));
+
+        let clean_en = sanitize_toast_message(raw, true, crate::i18n::Lang::En);
+        assert!(clean_en.contains("No internet connection"));
     }
 }

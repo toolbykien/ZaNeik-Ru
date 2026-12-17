@@ -549,7 +549,7 @@ pub fn handle_event(store: &Entity<AppStore>, ev: &str, payload: Value, cx: &mut
             crate::ui::info::clear_person_cache();
             if !uid.is_empty() {
                 store.update(cx, |s, cx| {
-                    let mut changed = false;
+                    let mut changed = s.patch_user_alias(&uid, &alias);
                     let target_name = if !alias.is_empty() {
                         Some(alias.clone())
                     } else {
@@ -1696,9 +1696,16 @@ fn refresh_friends_silent(store: Entity<AppStore>, cx: &mut App) {
         else {
             return;
         };
+        let aliases = spawn_bg(async { tokio::task::spawn_blocking(api::user_aliases).await })
+            .await
+            .ok()
+            .and_then(|r| r.ok());
         store.update(cx, |s, cx| {
             if !s.logged_in || s.session_gen != sess_gen {
                 return;
+            }
+            if let Some(a) = aliases {
+                s.set_user_aliases(a);
             }
             if let Ok(list) = friends_res {
                 s.friends = list;
@@ -1782,14 +1789,22 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                     });
                     let is_group = ft.as_ref().map(|(_, _, g)| *g).unwrap_or(false)
                         || payload_is_group;
-                    let resolved_sender = resolve_notification_sender_name(
-                        &s.threads,
-                        &s.friends,
-                        &tid,
-                        &m.sender_uid,
-                        &m.sender,
-                        is_group,
-                    );
+                    // Chỉ hiển thị, không gửi đi.
+                    let alias_sender = if is_group {
+                        s.alias_of(&m.sender_uid, "").map(str::to_string)
+                    } else {
+                        None
+                    };
+                    let resolved_sender = alias_sender.unwrap_or_else(|| {
+                        resolve_notification_sender_name(
+                            &s.threads,
+                            &s.friends,
+                            &tid,
+                            &m.sender_uid,
+                            &m.sender,
+                            is_group,
+                        )
+                    });
                     (ft, resolved_sender)
                 };
                 let preview = api::preview_text(&m);

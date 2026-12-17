@@ -7,7 +7,7 @@
 //!   1: Bạn bè (`UserPlus` — tự nạp danh bạ & lời mời khi bấm)
 //!   2: Thông báo (`Bell` + huy hiệu đỏ thông báo chưa xem — tự nạp thông báo khi bấm)
 //!   4: Thùng rác (`Trash` + huy hiệu phụ số tin trong thùng rác — tự làm mới bộ đệm khi bấm)
-//! - Dưới cùng: `flex_1()` spacer và duy nhất nút **Thiết lập ZaNeik** (`Settings`).
+//! - Dưới cùng: `flex_1()` spacer, lối tắt **Tài liệu của tôi** (`Cloud`) rồi nút **Thiết lập ZaNeik** (`Settings`).
 
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -215,6 +215,7 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         update_ready,
         update_version,
         floating_islands,
+        cloud_active,
     ) = {
         let s = store.read(cx);
         let floating_islands = s.shell_settings.floating_islands;
@@ -235,6 +236,9 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
             crate::system::updater::UpdatePhase::ReadyToRestart { .. }
         );
         let update_version = s.update_state.available_version().map(str::to_string);
+        let cloud_active = s.rail_tab == 0
+            && chat_actions::resolve_cloud_id(s)
+                .is_some_and(|c| s.active.as_deref() == Some(c.as_str()));
         (
             s.lang(),
             pal,
@@ -250,6 +254,7 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
             update_ready,
             update_version,
             floating_islands,
+            cloud_active,
         )
     };
 
@@ -317,7 +322,7 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         IconKind::Chat,
         20.0,
         13.0,
-        current_tab == 0,
+        current_tab == 0 && !cloud_active,
         false,
         format_badge(total_unread),
         false,
@@ -341,17 +346,38 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
                     hit
                 })
                 .unwrap_or(false);
-            st0.update(cx, |s, cx| {
+            let next_tid = st0.update(cx, |s, cx| {
                 let was_chat = s.rail_tab == 0;
+                let on_cloud = was_chat
+                    && chat_actions::resolve_cloud_id(s)
+                        .is_some_and(|c| s.active.as_deref() == Some(c.as_str()));
                 s.chat_menu = false;
                 s.show_info = false;
                 s.rail_tab = 0;
-                if was_chat && is_double {
+                let mut open_first = None;
+                if on_cloud {
+                    s.stranger_filter = false;
+                    let cloud_id = chat_actions::resolve_cloud_id(s);
+                    open_first = s
+                        .threads
+                        .iter()
+                        .find(|t| {
+                            !t.cloud
+                                && cloud_id.as_deref() != Some(t.id.as_str())
+                                && !t.hidden
+                                && crate::ui::sidebar::is_active_conversation(t, None)
+                        })
+                        .map(|t| t.id.clone());
+                } else if was_chat && is_double {
                     s.stranger_filter = false;
                     cx.emit(AppEvent::ScrollSidebarTop);
                 }
                 cx.notify();
+                open_first
             });
+            if let Some(tid) = next_tid {
+                chat_actions::select_thread(st0.clone(), tid, cx);
+            }
         },
     );
 
@@ -428,7 +454,45 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         },
     );
 
-    // Dưới cùng: duy nhất nút Thiết lập ZaNeik (42×42 bo 11px)
+    // Lối tắt phẳng Tài liệu của tôi (Cloud) ngay trên Thiết lập, cùng cỡ 42×42 bo 13px với các tab điều hướng.
+    let st_cloud = store.clone();
+    let btn_cloud = rail_nav_btn(
+        "rail-btn-my-documents",
+        t(lang, "Tài liệu của tôi", "My Documents"),
+        IconKind::Cloud,
+        20.0,
+        13.0,
+        cloud_active,
+        false,
+        None,
+        false,
+        pal,
+        move |_, cx| match chat_actions::resolve_cloud_id(st_cloud.read(cx)) {
+            Some(cid) => {
+                st_cloud.update(cx, |s, cx| {
+                    s.chat_menu = false;
+                    s.show_info = false;
+                    s.rail_tab = 0;
+                    cx.notify();
+                });
+                chat_actions::select_thread(st_cloud.clone(), cid, cx);
+            }
+            None => st_cloud.update(cx, |s, cx| {
+                let lang = s.lang();
+                s.show_toast(
+                    t(
+                        lang,
+                        "Chưa tìm thấy hội thoại Cloud / My Documents",
+                        "Cloud / My Documents chat not found",
+                    ),
+                    true,
+                    cx,
+                );
+            }),
+        },
+    );
+
+    // Dưới cùng: nút Thiết lập ZaNeik (42×42 bo 11px)
     // Khi có phiên bản mới: hiện chấm tròn tinh tế 8px góc trên-phải (viền cắt trùng nền rail),
     // bấm vào sẽ nhảy thẳng tới tab Hệ thống để cập nhật ngay.
     let st_settings = store.clone();
@@ -563,6 +627,7 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         .child(tab_notifs)
         .child(tab_trash)
         .child(div().flex_1())
+        .child(btn_cloud)
         .child(btn_settings)
         .into_any_element()
 }

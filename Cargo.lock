@@ -9281,6 +9281,7 @@ dependencies = [
  "keyring",
  "libc",
  "md5",
+ "qrcodegen",
  "reqwest",
  "rusqlite",
  "serde",
@@ -9340,7 +9341,7 @@ dependencies = [
 
 [[package]]
 name = "zaneik"
-version = "2.3.2"
+version = "2.4.1"
 dependencies = [
  "anyhow",
  "arboard",
