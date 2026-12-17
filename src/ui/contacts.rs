@@ -13,10 +13,11 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::prelude::*;
+use crate::ui::zoom::{logical, px};
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, BoxShadow, Context, ElementId, Entity,
     FontWeight, ListAlignment, ListState, MouseButton, ScrollHandle, ScrollStrategy, SharedString,
-    Subscription, UniformListScrollHandle, Window, div, ease_out_quint, list, point, px,
+    Subscription, UniformListScrollHandle, Window, div, ease_out_quint, list, point,
     uniform_list,
 };
 use gpui_component::Sizable as _;
@@ -311,6 +312,11 @@ impl ContactsPaneView {
 
         let mut subs = Vec::new();
         subs.push(cx.observe(&store, |_, _, cx| cx.notify()));
+        subs.push(cx.subscribe(&store, |this, _, event, _| {
+            if matches!(event, crate::app::AppEvent::ZoomChanged) {
+                this.friends_list_state.remeasure();
+            }
+        }));
         subs.push(
             cx.subscribe_in(&search_input, window, |_this, _inp, _ev: &InputEvent, _w, cx| {
                 cx.notify();
@@ -1026,8 +1032,8 @@ impl ContactsPaneView {
                                                 false,
                                                 pal,
                                                 move |ev, _, cx| {
-                                                    let x = f32::from(ev.position.x);
-                                                    let y = f32::from(ev.position.y);
+                                                    let x = logical(ev.position.x);
+                                                    let y = logical(ev.position.y);
                                                     let f_open = friend_more.clone();
                                                     view_more.update(cx, |this, cx| {
                                                         let same = this
@@ -1509,8 +1515,8 @@ impl ContactsPaneView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let vp = window.viewport_size();
-        let vw = f32::from(vp.width).max(360.0);
-        let vh = f32::from(vp.height).max(400.0);
+        let vw = logical(vp.width).max(360.0);
+        let vh = logical(vp.height).max(400.0);
         let side_w = if vw < 900.0 {
             0.0
         } else if vw < 1060.0 {
@@ -1704,7 +1710,7 @@ impl ContactsPaneView {
             .collect();
         let sent = s.sent_reqs.clone();
 
-        let vw = f32::from(window.viewport_size().width);
+        let vw = logical(window.viewport_size().width);
         let side_w = if vw > 100.0 && vw < 900.0 {
             0.0
         } else if vw > 100.0 && vw < 1060.0 {

@@ -12,10 +12,11 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::prelude::*;
+use crate::ui::zoom::px;
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, AsyncApp, BoxShadow, Div, ElementId, Entity,
     FontWeight, Hsla, ImageSource, MouseButton, ObjectFit, RenderImage, SharedString, Window, div,
-    ease_out_quint, img, point, px,
+    ease_out_quint, img, point,
 };
 use gpui_component::scroll::{Scrollbar, ScrollbarHandle, ScrollbarMode};
 use time::format_description::FormatItem;

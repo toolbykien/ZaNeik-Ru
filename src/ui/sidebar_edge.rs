@@ -11,11 +11,12 @@
 
 use std::time::{Duration, Instant};
 
+use crate::ui::zoom::px;
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, BoxShadow, ElementId, Entity, FontWeight,
     InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement, Path, PathBuilder,
     Pixels, Point, SharedString, StatefulInteractiveElement as _, Styled, Window, canvas, div,
-    ease_out_quint, linear_color_stop, linear_gradient, point, px,
+    ease_out_quint, linear_color_stop, linear_gradient, point,
 };
 
 use crate::api;

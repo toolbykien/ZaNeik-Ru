@@ -18,11 +18,12 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
+use crate::ui::zoom::{logical, px};
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, AsyncApp, BoxShadow, Context, ElementId, Entity,
     Focusable, FontWeight, Hsla, ImageSource, MouseButton, ObjectFit, ScrollHandle, ScrollStrategy,
     SharedString, Subscription, UniformListScrollHandle, WeakEntity, Window, div, img,
-    point, px, relative, uniform_list,
+    point, relative, uniform_list,
 };
 use gpui_component::Sizable as _;
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -680,7 +681,7 @@ impl SidebarView {
     fn smooth_scroll_threads_to_top(&mut self, cx: &mut Context<Self>) {
         self.scroll_top_gen = self.scroll_top_gen.wrapping_add(1);
         let gen = self.scroll_top_gen;
-        let start_y = f32::from(self.thread_scroll.0.borrow().base_handle.offset().y);
+        let start_y = logical(self.thread_scroll.0.borrow().base_handle.offset().y);
         if start_y >= -0.5 {
             self.thread_scroll.scroll_to_item(0, ScrollStrategy::Top);
             cx.notify();
@@ -704,7 +705,7 @@ impl SidebarView {
                             return false;
                         }
                         let cur_y =
-                            f32::from(this.thread_scroll.0.borrow().base_handle.offset().y);
+                            logical(this.thread_scroll.0.borrow().base_handle.offset().y);
                         if (cur_y - expected_y).abs() > 4.0 {
                             return false;
                         }
@@ -5516,7 +5517,7 @@ impl Render for SidebarView {
             _ => self.render_threads_pane(pal, lang, window, cx),
         };
 
-        let live_vw = f64::from(window.viewport_size().width);
+        let live_vw = logical(window.viewport_size().width) as f64;
         let effective_vw = if live_vw > 100.0 { live_vw } else { viewport.0 };
         let sidebar_w = compute_sidebar_width(compact_layout, effective_vw);
 
@@ -5990,8 +5991,8 @@ fn render_thread_row(
                 })
                 .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
                     cx.stop_propagation();
-                    let x = f64::from(ev.position.x);
-                    let y = f64::from(ev.position.y);
+                    let x = logical(ev.position.x) as f64;
+                    let y = logical(ev.position.y) as f64;
                     st_right.update(cx, |s, cx| {
                         s.thread_mute_sub = false;
                         s.thread_menu = Some((tid_right.clone(), x, y));

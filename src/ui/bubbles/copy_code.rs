@@ -4,7 +4,11 @@ use super::{
     escape_html_plain, icon, px, social_actions, t,
 };
 use crate::{i18n::Lang, message_code};
-use gpui::{AnyElement, ElementId, FontWeight, SharedString, Window, div, prelude::*};
+use gpui::{
+    AnyElement, ElementId, FontWeight, Pixels, ScrollEvent, ScrollHandle, SharedString, Window, div,
+    point, prelude::*,
+};
+use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use std::collections::HashMap;
 
 /// Chỉ tách link hoặc sprite ở ngoài mã. Giữ cả cặp dấu cho Codes::append.
@@ -318,6 +322,110 @@ impl RenderOnce for CopyButton {
     }
 }
 
+#[derive(IntoElement)]
+struct CodeScroll {
+    key: u64,
+    html: String,
+    content_w: f32,
+    overflows_x: bool,
+    pal: Palette,
+}
+
+impl RenderOnce for CodeScroll {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Self {
+            key,
+            html,
+            content_w,
+            overflows_x,
+            pal,
+        } = self;
+        let handle = window
+            .use_keyed_state(("code-scroll-handle", key), cx, |_, _| ScrollHandle::new())
+            .read(cx)
+            .clone();
+        let style = div()
+            .p(px(10.))
+            .when(overflows_x, |s| s.pb(px(14.)))
+            .border_0()
+            .text_size(px(13.))
+            .bg(pal.surface2)
+            .style()
+            .clone();
+
+        let scroll_handle = handle.clone();
+        let scroller = div()
+            .id("code-scroll")
+            .w_full()
+            .min_w_0()
+            .overflow_x_scroll()
+            .restrict_scroll_to_axis()
+            .track_scroll(&handle)
+            .on_scroll(move |ev: &ScrollEvent, window, cx| {
+                let delta = ev.delta.pixel_delta(window.line_height());
+                let shift_wheel =
+                    ev.modifiers.shift && delta.x == Pixels::ZERO && delta.y != Pixels::ZERO;
+                if shift_wheel {
+                    let max_x = f32::from(scroll_handle.max_offset().x).max(0.0);
+                    if max_x > 0.0 {
+                        let cur = scroll_handle.offset();
+                        let next_x = (f32::from(cur.x) + f32::from(delta.y)).clamp(-max_x, 0.0);
+                        scroll_handle.set_offset(point(Pixels::from(next_x), cur.y));
+                        window.refresh();
+                    }
+                    cx.stop_propagation();
+                } else if delta.x.abs() > delta.y.abs() {
+                    // Đang cuộn ngang trong khối mã: chặn sự kiện lan lên khung chat dọc.
+                    cx.stop_propagation();
+                }
+            })
+            .child(
+                div().w(px(content_w)).flex_shrink_0().child(
+                    TextView::html("code-text", html)
+                        .selectable(true)
+                        .text_color(pal.text)
+                        .style(gpui_component::text::TextViewStyle::default().code_block(style)),
+                ),
+            );
+
+        let thumb_bg = if pal.is_dark {
+            super::hexa(0x94a3b8, 0.34)
+        } else {
+            super::hexa(0x64748b, 0.30)
+        };
+        let thumb_hover = if pal.is_dark {
+            super::hexa(0xcbd5e1, 0.56)
+        } else {
+            super::hexa(0x475569, 0.52)
+        };
+        let thumb_active = if pal.is_dark {
+            super::hexa(0xe2e8f0, 0.72)
+        } else {
+            super::hexa(0x334155, 0.68)
+        };
+
+        div()
+            .relative()
+            .w_full()
+            .min_w_0()
+            .child(scroller)
+            .when(overflows_x, move |wrap| {
+                wrap.child(
+                    Scrollbar::horizontal(&handle)
+                        .id("code-scroll-h")
+                        .mode(ScrollbarMode::Always)
+                        .styles(move |styles| {
+                            styles
+                                .track(|s| s.bg(gpui::transparent_black()))
+                                .thumb(move |s| s.bg(thumb_bg))
+                                .thumb_hover(move |s| s.bg(thumb_hover))
+                                .thumb_active(move |s| s.bg(thumb_active))
+                        }),
+                )
+            })
+    }
+}
+
 fn block(
     store: &Entity<AppStore>,
     code: &str,
@@ -340,15 +448,11 @@ fn block(
         })
         .max()
         .unwrap_or_default();
-    let content_w = (columns as f32 * 8.8 + 28.).max(width - 2.);
+    let natural_w = columns as f32 * 8.8 + 28.;
+    let inner_w = (width - 2.).max(0.0);
+    let overflows_x = natural_w > inner_w + 1.0;
+    let content_w = natural_w.max(inner_w);
     let html = format!("<pre><code>{}\n</code></pre>", escape_html_plain(code));
-    let style = div()
-        .p(px(10.))
-        .border_0()
-        .text_size(px(13.))
-        .bg(pal.surface2)
-        .style()
-        .clone();
     div()
         .w(px(width))
         .max_w_full()
@@ -381,23 +485,13 @@ fn block(
                     })
                 }),
         )
-        .child(
-            div()
-                .id("code-scroll")
-                .w_full()
-                .min_w_0()
-                .overflow_x_scroll()
-                .child(
-                    div().w(px(content_w)).flex_shrink_0().child(
-                        TextView::html("code-text", html)
-                            .selectable(true)
-                            .text_color(pal.text)
-                            .style(
-                                gpui_component::text::TextViewStyle::default().code_block(style),
-                            ),
-                    ),
-                ),
-        )
+        .child(CodeScroll {
+            key: super::hash_u64(code),
+            html,
+            content_w,
+            overflows_x,
+            pal,
+        })
         .into_any_element()
 }
 

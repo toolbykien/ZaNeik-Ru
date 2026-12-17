@@ -9,10 +9,11 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 use gpui::prelude::*;
+use crate::ui::zoom::{logical, px};
 use gpui::{
     AnyElement, App, AsyncApp, Background, BoxShadow, ElementId, Entity, FontWeight, Hsla,
     ImageSource, MouseButton, ObjectFit, SharedString, Window, div, img, linear_color_stop,
-    linear_gradient, point, px,
+    linear_gradient, point,
 };
 use gpui_component::text::TextView;
 use gpui_component::tooltip::Tooltip;
@@ -35,7 +36,7 @@ use crate::ui::media as m;
 use crate::ui::reaction::{render_heart_bursts, render_reaction_pills};
 use crate::ui::rich::{extract_first_url, render_link_preview_card, render_rich_card};
 use crate::ui::rows::Row;
-use crate::ui::theme::{Palette, hex, hexa, msg_font_px};
+use crate::ui::theme::{Palette, hex, hexa};
 
 mod chat_gif;
 mod copy_code;
@@ -1438,7 +1439,7 @@ fn extract_card_bg_color(bg: &str) -> Option<Hsla> {
 /// Ước lượng chiều rộng thực tế của khung chat hiện tại (trừ Rail 64px, Sidebar/Info khi không overlay)
 /// để mọi bong bóng tin nhắn, ảnh, album, quote luôn co gọn thông minh như Zalo mobile khi kéo hẹp cửa sổ.
 fn chat_pane_width(store: &Entity<AppStore>, window: &Window, cx: &App) -> f32 {
-    let vp_w = f32::from(window.viewport_size().width);
+    let vp_w = logical(window.viewport_size().width);
     let s = store.read(cx);
     let vw = if vp_w > 100.0 {
         vp_w
@@ -1587,7 +1588,6 @@ pub fn render_message_row(
                 select_mode,
                 is_selected,
                 flash_ts,
-                font_px,
                 thread_av,
                 thread_name,
                 member_index,
@@ -1602,7 +1602,6 @@ pub fn render_message_row(
                     s.select_mode,
                     s.selected_msgs.contains(idx),
                     s.flash_ts,
-                    msg_font_px(&s.shell_settings.font_size),
                     th.map(|t| t.avatar.clone()).unwrap_or_default(),
                     th.map(|t| t.name.clone()).unwrap_or_default(),
                     Arc::clone(&s.group_member_index),
@@ -1615,6 +1614,7 @@ pub fn render_message_row(
                 return div().into_any_element();
             };
 
+            let font_px = 14.0_f32;
             let chat_w = chat_pane_width(store, window, cx);
             let is_narrow_chat = chat_w < 560.0;
             let bubble_max_w = responsive_bubble_max_w(chat_w, *mine);
@@ -2580,8 +2580,8 @@ fn render_hover_toolbar(
             t(lang, "Thả cảm xúc", "Add reaction"),
             IconKind::Smile,
             Box::new(move |ev, _, cx| {
-                let x = f32::from(ev.position.x) as f64;
-                let y = f32::from(ev.position.y) as f64;
+                let x = logical(ev.position.x) as f64;
+                let y = logical(ev.position.y) as f64;
                 st_react.update(cx, |s, cx| {
                     s.close_popovers();
                     s.react_at = (x, y);
@@ -2621,8 +2621,8 @@ fn render_hover_toolbar(
             t(lang, "Thêm tuỳ chọn", "More actions"),
             IconKind::MoreHoriz,
             Box::new(move |ev, _, cx| {
-                let x = f32::from(ev.position.x) as f64;
-                let y = f32::from(ev.position.y) as f64;
+                let x = logical(ev.position.x) as f64;
+                let y = logical(ev.position.y) as f64;
                 st_more.update(cx, |s, cx| {
                     s.close_popovers();
                     s.msg_menu = Some((idx, x, y));
@@ -3717,8 +3717,8 @@ fn album_row_plan(count: usize, first_is_wide: bool) -> Vec<(usize, f32)> {
 }
 
 fn open_bubble_menu(store: &Entity<AppStore>, msg_idx: usize, ev: &gpui::MouseDownEvent, cx: &mut App) {
-    let x = f32::from(ev.position.x) as f64;
-    let y = f32::from(ev.position.y) as f64;
+    let x = logical(ev.position.x) as f64;
+    let y = logical(ev.position.y) as f64;
     store.update(cx, |s, cx| {
         s.close_popovers();
         s.msg_menu = Some((msg_idx, x, y));

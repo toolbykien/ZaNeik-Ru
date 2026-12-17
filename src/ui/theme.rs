@@ -335,6 +335,7 @@ pub const SIGNATURE_THEMES: &[(&str, &str, &str, u32, u32, u32)] = &[
     ("nord", "Nordic Frost", "Nordic Frost", 0x242933, 0x3b4252, 0x88c0d0),
     ("emerald", "Emerald Forest", "Emerald Forest", 0x041411, 0x0e2c25, 0x10b981),
     ("amethyst", "Midnight Amethyst", "Midnight Amethyst", 0x0f091a, 0x1d1430, 0xa855f7),
+    ("sakura", "Sakura Sương", "Sakura Mist", 0xf7f0f5, 0xffffff, 0xdb2777),
 ];
 
 /// Returns whether the configured theme resolves to light mode.
@@ -342,6 +343,7 @@ pub const SIGNATURE_THEMES: &[(&str, &str, &str, u32, u32, u32)] = &[
 pub fn is_light_theme(theme: &str) -> bool {
     let t = theme.trim();
     t.eq_ignore_ascii_case("light")
+        || t.eq_ignore_ascii_case("sakura")
         || (t.eq_ignore_ascii_case("system") && SYSTEM_LIGHT_APPEARANCE.load(Ordering::Relaxed))
 }
 
@@ -565,9 +567,58 @@ fn apply_signature_rail_and_accent(
 }
 
 /// Trả về bảng màu ứng với `shell_settings.theme`
-/// (`"light"` | `"dark"` | `"system"` | `"ocean"` | `"oled"` | `"catppuccin"` | `"nord"` | `"emerald"` | `"amethyst"`).
+/// (`"light"` | `"dark"` | `"system"` | `"sakura"` | `"ocean"` | `"oled"` | `"catppuccin"` | `"nord"` | `"emerald"` | `"amethyst"`).
 pub fn palette(theme: &str) -> Palette {
     match theme.trim().to_ascii_lowercase().as_str() {
+        "sakura" => {
+            let mut p = light_palette();
+            p.bg = hex(0xf7f0f5);
+            p.bg2 = hex(0xfdfafc);
+            p.panel2 = hex(0xfaf3f8);
+            p.chat_bg = hex(0xf3eaf1);
+            p.surface = hex(0xffffff);
+            p.surface2 = hex(0xf5ebf2);
+            p.surface3 = hex(0xebdce7);
+            p.glass = hexa(0xfdfafc, 0.96);
+            p.border = hexa(0x4a1d3d, 0.11);
+            p.line_soft = hexa(0x4a1d3d, 0.065);
+            p.border_strong = hexa(0x4a1d3d, 0.20);
+            p.pinned_bg = hex(0xfaf0f6);
+            p.composer_bg = hex(0xffffff);
+            p.hover_subtle = hexa(0xdb2777, 0.065);
+            p.text = hex(0x1f1224);
+            p.text2 = hex(0x4a354f);
+            p.muted = hex(0x7c6382);
+            p.faint = hex(0xa28aa8);
+            if ACTIVE_PRIMARY_RGB.load(Ordering::Relaxed) == DEFAULT_PRIMARY_SENTINEL {
+                let acc_rgb = 0xdb2777;
+                let acc2_rgb = 0xbe185d;
+                let acc_fg_rgb = 0xbe185d;
+                let ink_rgb = contrast_ink_rgb(acc_rgb);
+                let rail_rgb = 0xd93878;
+                let rail_ink = contrast_ink_rgb(rail_rgb);
+                p.rail = hex(rail_rgb);
+                p.rail_fg = hexa(rail_ink, 0.88);
+                p.rail_ink_rgb = rail_ink;
+                p.rail_ink = hex(rail_ink);
+                p.rail_hover = hexa(rail_ink, 0.14);
+                p.rail_active = hexa(rail_ink, 0.22);
+                p.accent_rgb = acc_rgb;
+                p.accent = hex(acc_rgb);
+                p.accent2 = hex(acc2_rgb);
+                p.accent_fg = hex(acc_fg_rgb);
+                p.accent_soft = hexa(acc_rgb, 0.11);
+                p.accent_border = hexa(acc_rgb, 0.28);
+                p.accent_ink = hex(ink_rgb);
+                p.accent_grad_start = hex(0xf472b6);
+                p.accent_grad_end = hex(0xdb2777);
+                p.accent_grad_hover_start = hex(0xf9a8d4);
+                p.accent_grad_hover_end = hex(0xbe185d);
+                p.mine = hex(0xfce7f3);
+                p.mine_border = hexa(acc_rgb, 0.22);
+            }
+            p
+        }
         "ocean" => {
             let mut p = dark_palette();
             p.bg = hex(0x050e1a);
@@ -713,16 +764,6 @@ pub fn palette(theme: &str) -> Palette {
     }
 }
 
-/// Cỡ chữ tin nhắn (px) theo `shell_settings.font_size` (`"small"` | `"medium"` | `"large"`).
-#[inline]
-pub fn msg_font_px(size: &str) -> f32 {
-    match size.trim().to_ascii_lowercase().as_str() {
-        "sm" | "small" => 13.0,
-        "lg" | "large" => 16.0,
-        _ => 14.0,
-    }
-}
-
 /// Đồng bộ màu nền & chữ thanh tiêu đề Windows (Titlebar) theo đúng màu chủ đề hiện hành
 /// qua DWM API (`DWMWA_USE_IMMERSIVE_DARK_MODE`, `DWMWA_CAPTION_COLOR`, `DWMWA_TEXT_COLOR`).
 #[cfg(target_os = "windows")]
@@ -755,6 +796,7 @@ fn sync_windows_titlebar_theme(theme: &str, pal: Palette) {
     }
 
     let (cap_rgb, txt_rgb) = match theme.trim().to_ascii_lowercase().as_str() {
+        "sakura" => (0xf7f0f5, 0x1f1224),
         "ocean" => (0x050e1a, 0xf0f7ff),
         "oled" => (0x000000, 0xffffff),
         "catppuccin" => (0x11111b, 0xcdd6f4),
@@ -844,6 +886,7 @@ pub fn sync_gpui_component_theme(theme: &str, window: Option<&mut Window>, cx: &
         "nord" => 6,
         "emerald" => 7,
         "amethyst" => 8,
+        "sakura" => 9,
         _ => if light { 2 } else { 1 },
     };
     let mode_changed = cx
@@ -859,11 +902,14 @@ pub fn sync_gpui_component_theme(theme: &str, window: Option<&mut Window>, cx: &
         && (mode_changed
             || SYNCED_THEME_STATE.load(Ordering::Relaxed) != target_tag
             || SYNCED_PRIMARY_RGB.load(Ordering::Relaxed) != active_primary
-            || Theme::global(cx).font_family.as_ref() != active_font)
+            || Theme::global(cx).font_family.as_ref() != active_font
+            || Theme::global(cx).font_size != super::zoom::px(16.0))
     {
         let pal = palette(theme);
         Theme::update(cx, |th| {
             th.font_family = active_font.into();
+            th.font_size = super::zoom::px(16.0);
+            th.mono_font_size = super::zoom::px(13.0);
             apply_component_palette(th, pal);
         });
         sync_windows_titlebar_theme(theme, pal);
@@ -937,14 +983,6 @@ mod tests {
         assert_ne!(d.bg, l.bg);
         assert_ne!(d.chat_bg, l.chat_bg);
         assert_ne!(d.mine, l.mine);
-    }
-
-    #[test]
-    fn msg_font_px_maps_sizes() {
-        assert_eq!(msg_font_px("small"), 13.0);
-        assert_eq!(msg_font_px("medium"), 14.0);
-        assert_eq!(msg_font_px("large"), 16.0);
-        assert_eq!(msg_font_px(""), 14.0);
     }
 
     #[test]

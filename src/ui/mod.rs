@@ -1,5 +1,7 @@
 //! Root GPUI Shell và điều phối toàn bộ giao diện ZaNeik (3-pane + Login + Overlays + Cửa sổ cuộc gọi).
 
+#![deny(clippy::disallowed_methods)]
+
 pub mod active_call_window;
 pub mod app_lock;
 pub mod bubbles;
@@ -28,15 +30,18 @@ pub mod settings;
 pub mod sidebar;
 pub mod sidebar_edge;
 pub mod contact_manager;
+pub mod stepped_slider;
 pub mod storage_modal;
 pub mod theme;
+pub mod zoom;
 
 use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
+use crate::ui::zoom::{logical, px};
 use gpui::{
     Animation, AnimationExt as _, BoxShadow, MouseButton, StatefulInteractiveElement as _,
-    StyledImage as _, div, ease_out_quint, point, px, size,
+    StyledImage as _, div, ease_out_quint, point,
     App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
     KeyDownEvent, ParentElement, Render, Styled, Subscription, Window,
 };
@@ -165,11 +170,11 @@ impl RootShell {
         subs.push(cx.subscribe_in(
             &store,
             window,
-            |_this, _store, ev: &AppEvent, window, cx| match ev {
+            |this, _store, ev: &AppEvent, window, cx| match ev {
                 AppEvent::LoggedInChanged(logged_in) => {
                     if *logged_in {
                         let (w, h, max) = system::saved_chat_window_size();
-                        window.resize(size(px(w as f32), px(h as f32)));
+                        window.resize(zoom::unscaled_window_size(w, h));
                         if max && !window.is_maximized() {
                             window.zoom_window();
                         }
@@ -177,9 +182,14 @@ impl RootShell {
                         if window.is_maximized() {
                             window.zoom_window();
                         }
-                        window.resize(size(px(400.0), px(640.0)));
+                        window.resize(zoom::window_size(400.0, 640.0, window.display(cx).as_deref()));
                     }
                     cx.notify();
+                }
+                AppEvent::ZoomChanged => {
+                    if !this.store.read(cx).logged_in && !window.is_maximized() {
+                        window.resize(zoom::window_size(400.0, 640.0, window.display(cx).as_deref()));
+                    }
                 }
                 AppEvent::StateChanged
                 | AppEvent::ScrollChatBottom
@@ -1241,13 +1251,14 @@ fn append_csd_resize_handles(mut root: gpui::Stateful<gpui::Div>) -> gpui::State
 
 impl Render for RootShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        zoom::sync_rem_size(window, cx);
         // Giải phóng ngay GPU Texture Atlas của các ảnh đã bị đuổi khỏi LRU hoặc sau khi đóng Lightbox.
         let _ = crate::app::media_cache::flush_dropped_images_in_window(window, cx);
 
         // Đồng bộ viewport + tiêu đề unread + theme gpui-component.
         let vp = window.viewport_size();
-        let vw = f32::from(vp.width) as f64;
-        let vh = f32::from(vp.height) as f64;
+        let vw = logical(vp.width) as f64;
+        let vh = logical(vp.height) as f64;
         let first_layout_frame = self.last_viewport.0 < 1.0;
         if (vw - self.last_viewport.0).abs() > 1.0 || (vh - self.last_viewport.1).abs() > 1.0 {
             self.last_viewport = (vw, vh);
@@ -1477,7 +1488,7 @@ impl Render for RootShell {
                     this.finish_droplet_drag_or_click(cx);
                     return;
                 }
-                let y = f32::from(ev.position.y);
+                let y = logical(ev.position.y);
                 let dy = y - this.droplet_drag_start_y;
                 if dy.abs() >= 5.0 {
                     this.droplet_drag_moved = true;
@@ -2054,7 +2065,7 @@ impl Render for RootShell {
                 self.droplet_anim_gen,
                 pal,
                 move |ev, _, cx| {
-                    let y = f32::from(ev.position.y);
+                    let y = logical(ev.position.y);
                     view_down.update(cx, |this, cx| {
                         this.droplet_dragging = true;
                         this.droplet_drag_start_y = y;
@@ -2174,7 +2185,7 @@ impl Render for RootShell {
                         return;
                     }
                     cx.stop_propagation();
-                    let y = f32::from(ev.position.y);
+                    let y = logical(ev.position.y);
                     let dy = y - this.droplet_drag_start_y;
                     if dy.abs() >= 5.0 {
                         this.droplet_drag_moved = true;

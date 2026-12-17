@@ -16,11 +16,12 @@
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
+use crate::ui::zoom::{logical, px};
 use gpui::{
     AnimationExt as _, AnyElement, App, BoxShadow, ClipboardEntry, Context, Entity, Focusable as _,
     FontStyle, FontWeight, HighlightStyle, ImageSource, KeyDownEvent, MouseButton, ObjectFit,
     Render, SharedString, StrikethroughStyle, Subscription, UnderlineStyle, Window, div, img,
-    linear_color_stop, linear_gradient, point, px,
+    linear_color_stop, linear_gradient, point,
 };
 use gpui_component::ActiveTheme as _;
 use gpui_component::input::{
@@ -2015,7 +2016,7 @@ impl ComposerView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let vw = f32::from(window.viewport_size().width);
+        let vw = logical(window.viewport_size().width);
         let max_stickers = if beside_emoji_picker {
             if vw > 100.0 && vw < 760.0 { 4 } else { 5 }
         } else if vw > 100.0 && vw < 580.0 {

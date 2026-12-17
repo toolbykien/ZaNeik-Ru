@@ -2,6 +2,7 @@
 use super::{
     icons::{icon, IconKind},
     theme::{self, hexa, Palette},
+    zoom::px,
 };
 use crate::app::{
     app_lock::{self, IdleTimer, LockError, Mode, Outcome},
@@ -11,7 +12,7 @@ use crate::i18n::{t, Lang};
 use crate::system::auth::{NativeAuth, SystemAuth};
 use gpui::prelude::*;
 use gpui::{
-    div, ease_out_quint, img, linear_color_stop, linear_gradient, point, px, Animation,
+    div, ease_out_quint, img, linear_color_stop, linear_gradient, point, Animation,
     AnimationExt as _, AnyElement, App, AsyncApp, BoxShadow, Div, ElementId, Entity, FocusHandle,
     FontWeight, ImageSource, ObjectFit, SharedString, Stateful, Window,
 };
@@ -494,6 +495,7 @@ pub fn render(
     let mut card = div()
         .id("al-card")
         .relative()
+        .flex_shrink_0()
         .w_full()
         .max_w(px(404.0))
         .rounded(px(24.0))
@@ -1131,16 +1133,26 @@ pub fn render(
         )
         .child(
             div()
+                .id("app-lock-scroll")
                 .relative()
                 .size_full()
+                .overflow_y_scroll()
                 .px(px(16.0))
                 .py(px(8.0))
                 .flex()
                 .flex_col()
                 .items_center()
-                .justify_center()
-                .child(card)
-                .child(trust_hint),
+                .child(
+                    div()
+                        .my_auto()
+                        .w_full()
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .child(card)
+                        .child(trust_hint),
+                ),
         )
         .into_any_element()
 }

@@ -26,7 +26,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    px, size, App, AppContext, AsyncApp, Bounds, Entity, QuitMode, TitlebarOptions, WindowBounds,
+    App, AppContext, AsyncApp, Bounds, Entity, QuitMode, TitlebarOptions, WindowBounds,
     WindowDecorations, WindowHandle, WindowOptions,
 };
 use gpui_component::Root;
@@ -159,7 +159,11 @@ fn open_main_window(
     } else {
         (boot_win.inner_w, boot_win.inner_h, boot_win.maximized)
     };
-    let win_size = size(px(w as f32), px(h as f32));
+    let win_size = if logged_in || boot_win.has_saved_session {
+        ui::zoom::unscaled_window_size(w, h)
+    } else {
+        ui::zoom::window_size(w, h, cx.primary_display().as_deref())
+    };
     let bounds = Bounds::centered(None, win_size, cx);
     let window_bounds = if maximized && !selftest::is_headless_self_test() {
         WindowBounds::Maximized(bounds)
@@ -183,7 +187,7 @@ fn open_main_window(
         is_resizable: true,
         is_minimizable: true,
         app_id: Some("zaneik".to_string()),
-        window_min_size: Some(size(px(boot_win.min_w as f32), px(boot_win.min_h as f32))),
+        window_min_size: Some(ui::zoom::unscaled_window_size(boot_win.min_w, boot_win.min_h)),
         window_decorations: Some(WindowDecorations::Server),
         icon,
         ..Default::default()
@@ -581,6 +585,7 @@ fn main() {
         });
 
         let store = cx.new(|_| app::AppStore::new());
+        ui::zoom::init(store.clone(), cx);
         let (initial_theme, initial_font, initial_primary) = {
             let s = store.read(cx);
             (

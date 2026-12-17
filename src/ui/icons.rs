@@ -5,7 +5,8 @@
 
 use std::borrow::Cow;
 
-use gpui::{AnyElement, AssetSource, Hsla, IntoElement, SharedString, Styled, px, svg};
+use crate::ui::zoom::px;
+use gpui::{AnyElement, AssetSource, Hsla, IntoElement, SharedString, Styled, svg};
 
 macro_rules! icon_svg {
     ($body:literal) => {
