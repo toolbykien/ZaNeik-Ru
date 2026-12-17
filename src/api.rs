@@ -5051,6 +5051,8 @@ pub struct UserProfileDetail {
     pub is_friend: bool,
     pub online: bool,
     pub oa: bool,
+    /// Cờ đồng bộ từ máy chủ Zalo (`isBlockFeed`) nếu payload có trả về.
+    pub is_block_feed: Option<bool>,
 }
 
 fn flag_of(v: &Value, key: &str) -> bool {
@@ -5072,6 +5074,7 @@ fn user_profile_from(v: &Value) -> UserProfileDetail {
         is_friend: flag_of(v, "is_friend"),
         online: flag_of(v, "online"),
         oa: flag_of(v, "oa"),
+        is_block_feed: v.get("is_block_feed").and_then(|x| x.as_bool()),
     }
 }
 
@@ -5473,6 +5476,12 @@ pub async fn set_block_friend(fid: &str, block: bool) -> Result<(), String> {
 
 pub async fn set_block_feed(fid: &str, block: bool) -> Result<(), String> {
     core().set_block_feed(fid, block).await.map(|_| ())
+}
+
+pub async fn blocked_feed_uids_async() -> std::collections::HashSet<String> {
+    tokio::task::spawn_blocking(|| core().blocked_feed_uids())
+        .await
+        .unwrap_or_default()
 }
 
 pub async fn related_groups(fid: &str) -> Result<Vec<String>, String> {

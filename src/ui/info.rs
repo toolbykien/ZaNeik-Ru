@@ -3823,6 +3823,14 @@ fn ensure_person_extra(store: &Entity<AppStore>, uid: &str, is_self: bool, cx: &
                         }
                     }
                     if let Some(ref det) = prof_opt {
+                        // Đồng bộ trạng thái Chặn xem Nhật ký từ server (nếu thiết bị khác vừa thay đổi).
+                        if let Some(blocked) = det.is_block_feed {
+                            if blocked {
+                                s.blocked_feed_uids.insert(uid_k.clone());
+                            } else {
+                                s.blocked_feed_uids.remove(&uid_k);
+                            }
+                        }
                         // Nếu người dùng đã bấm phóng to avatar trong Lightbox khi `full_avatar`
                         // chưa kịp về: tự động nâng cấp nóng URL của Lightbox lên bản độ phân giải gốc!
                         let full_av = det.full_avatar.trim();

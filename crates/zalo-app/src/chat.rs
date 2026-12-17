@@ -5606,6 +5606,10 @@ impl AppCore {
         if let Ok(extra) = extra_res {
             merge_profile_extra(&mut prof, &extra);
         }
+        // Đồng bộ 2 chiều trạng thái Chặn xem Nhật ký nếu máy chủ trả về cờ `isBlockFeed`.
+        if let Some(blocked) = prof.get("is_block_feed").and_then(Value::as_bool) {
+            self.db.set_feed_blocked(&resolved_uid, blocked);
+        }
         // Lưu ảnh gốc (`full_avatar`) riêng cho Lightbox phóng to, giữ nguyên `avatar` vuông đã cắt
         // của Zalo (`getprofiles/v2`) cho vòng tròn đại diện; chỉ fallback sang `full_avatar` khi thiếu.
         if let Ok(full_av) = full_av_res {
@@ -6076,6 +6080,9 @@ impl AppCore {
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .unwrap_or("");
+            if let Some(blocked) = f.as_object().and_then(extract_block_feed_flag) {
+                self.db.set_feed_blocked(&uid, blocked);
+            }
             user_ops.push(FriendDbEntry {
                 uid: uid.clone(),
                 name: name.clone(),
@@ -6382,7 +6389,7 @@ impl AppCore {
         ctx.api_version = PC_API_VERSION;
         let host = zalo_core::api::resolve_host(&self.service_map_value(), &["friend"])
             .unwrap_or_else(|| "https://tt-friend-wpa.chat.zalo.me".to_string());
-        zalo_core::api::pc_post(
+        let res = zalo_core::api::pc_post(
             &ctx,
             &parts.secret,
             &host,
@@ -6395,7 +6402,14 @@ impl AppCore {
             Some(&parts.cookies),
         )
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+        self.db.set_feed_blocked(fid, block);
+        Ok(res)
+    }
+
+    /// Trả về danh sách UID đang bị chặn xem Nhật ký đã lưu cục bộ trong SQLite.
+    pub fn blocked_feed_uids(&self) -> std::collections::HashSet<String> {
+        self.db.blocked_feed_uids()
     }
 
     /// Lấy danh sách ID nhóm chung với 1 người dùng (`POST /api/friend/group/related`).
@@ -7608,6 +7622,27 @@ fn normalize_user_profile(v: &Value, fallback_uid: &str) -> Value {
 }
 
 /// Bổ sung các trường còn thiếu vào hồ sơ đã chuẩn hoá từ phản hồi `/api/social/profile/extra`.
+/// Trích cờ chặn xem Nhật ký từ payload Zalo (`isBlockFeed` / `blockFeed` / `isBlockedFeed` / `hideFeed`).
+fn extract_block_feed_flag(obj: &serde_json::Map<String, Value>) -> Option<bool> {
+    for k in [
+        "isBlockFeed",
+        "blockFeed",
+        "isBlockedFeed",
+        "is_block_feed",
+        "hideFeed",
+    ] {
+        if let Some(v) = obj.get(k) {
+            if let Some(b) = v.as_bool() {
+                return Some(b);
+            }
+            if let Some(n) = v.as_i64() {
+                return Some(n != 0);
+            }
+        }
+    }
+    None
+}
+
 fn merge_profile_extra(prof: &mut Value, extra: &Value) {
     let Some(dst) = prof.as_object_mut() else {
         return;
@@ -7619,6 +7654,9 @@ fn merge_profile_extra(prof: &mut Value, extra: &Value) {
     let Some(obj) = src.as_object() else {
         return;
     };
+    if let Some(blocked) = extract_block_feed_flag(obj) {
+        dst.insert("is_block_feed".into(), Value::Bool(blocked));
+    }
     let is_empty_field = |m: &serde_json::Map<String, Value>, k: &str| {
         m.get(k).and_then(Value::as_str).unwrap_or("").trim().is_empty()
     };

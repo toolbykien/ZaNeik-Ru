@@ -722,10 +722,14 @@ pub async fn hydrate_threads_local_instant_async(store: Entity<AppStore>, cx: &m
     if skip {
         return;
     }
-    let local = spawn_bg(api::threads_local_instant_async())
-        .await
-        .unwrap_or_default();
-    if local.is_empty() {
+    let (local, blocked_feed) = spawn_bg(async {
+        let local = api::threads_local_instant_async().await;
+        let blocked = api::blocked_feed_uids_async().await;
+        (local, blocked)
+    })
+    .await
+    .unwrap_or_default();
+    if local.is_empty() && blocked_feed.is_empty() {
         return;
     }
     cx.update(|cx| {
@@ -745,11 +749,16 @@ pub async fn hydrate_threads_local_instant_async(store: Entity<AppStore>, cx: &m
         let labels = api::cached_labels().labels;
         store.update(cx, |s, cx| {
             s.conv_labels = labels;
-            s.threads = local;
+            s.blocked_feed_uids = blocked_feed;
+            if !local.is_empty() {
+                s.threads = local;
+            }
             s.sync_unread_badge();
             cx.notify();
         });
-        api::prewarm_top_threads(prewarm_ids);
+        if !prewarm_ids.is_empty() {
+            api::prewarm_top_threads(prewarm_ids);
+        }
     });
 }
 

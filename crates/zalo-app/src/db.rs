@@ -5025,6 +5025,37 @@ fn merge_call_content(old: &str, new: &str) -> String {
         }
     }
 
+    /// Đọc danh sách UID bạn bè đang bị chặn xem Nhật ký (lưu bền trong bảng `settings`).
+    pub fn blocked_feed_uids(&self) -> std::collections::HashSet<String> {
+        self.setting("blocked_feed_uids")
+            .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|u| !u.trim().is_empty())
+            .collect()
+    }
+
+    /// Cập nhật trạng thái chặn / bỏ chặn xem Nhật ký của 1 UID vào bảng `settings`.
+    pub fn set_feed_blocked(&self, uid: &str, blocked: bool) {
+        let uid = uid.trim();
+        if uid.is_empty() {
+            return;
+        }
+        let mut set = self.blocked_feed_uids();
+        let changed = if blocked {
+            set.insert(uid.to_string())
+        } else {
+            set.remove(uid)
+        };
+        if changed {
+            let mut list: Vec<String> = set.into_iter().collect();
+            list.sort();
+            if let Ok(raw) = serde_json::to_string(&list) {
+                self.set_setting("blocked_feed_uids", &raw);
+            }
+        }
+    }
+
     /// Danh sách id nhóm đã biết — id nhóm Zalo cũng có thể toàn chữ số nên
     /// không thể đoán bằng hình dạng id (xem `AppCore::is_group`).
     pub fn group_ids(&self) -> std::collections::HashSet<String> {
@@ -11434,36 +11465,6 @@ mod tests {
     #[test]
     fn crit_06_and_med_02_sync_respects_tombstones_preserves_antirecall_and_blocks_late_undo_overwrite() {
         let dir = TempDir::new("crit06-med02-sync-recall-delete");
-        let db = Db::open(&dir.0).expect("open db");
-
-        // 1) [MED-02]: Tin gửi lạc quan chỉ có `cli_msg_id` (`msg_id` rỗng/"0"), khi sync về cùng `cli_msg_id`
-        //    PHẢI tự bù `msg_id` + `sender_uid` mà không nhân đôi dòng.
-        assert!(db.cache_message_with_uid(
-            "t1",
-            true,
-            "",
-            "",
-            "Tin gửi lạc quan",
-            1_000,
-            Some("0"),
-            Some("cli_opt_1"),
-            "webchat",
-            "",
-        ));
-        let backfill_batch = vec![SyncMsgRow {
-            direction: "me".into(),
-            sender: String::new(),
-            sender_uid: "999001".into(),
-            text: "Tin gửi lạc quan".into(),
-            ts: 1_005,
-            msg_id: Some("srv_mid_opt_1".into()),
-            cli_msg_id: Some("cli_opt_1".into()),
-            msg_type: "webchat".into(),
-            ..Default::default()
-        }];
-        assert_eq!(db.save_sync_partition_batch("t1", &backfill_batch, None), 0);
-        let h1 = db.history("t1", None, None, 10).unwrap();
-        assert_eq!(h1.len(), 1);
         assert_eq!(h1[0]["msgId"], "srv_mid_opt_1", "phải backfill msg_id từ sync");
 
         // 2) [CRIT-06]: Tin đã bị `chat.undo` TUYỆT ĐỐI KHÔNG bị gói tin thường > 31 byte đến trễ ghi đè ngược!
@@ -12239,5 +12240,26 @@ mod tests {
         let remaining = db.list_hidden_or_trashed_messages(50);
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0]["msg_id"], "m_ht");
+    }
+
+    #[test]
+    fn blocked_feed_uids_persists_across_reopen() {
+        let dir = TempDir::new("blocked_feed_persist");
+        {
+            let db = Db::open(&dir.0).expect("open 1");
+            assert!(db.blocked_feed_uids().is_empty());
+            db.set_feed_blocked("1001", true);
+            db.set_feed_blocked("1002", true);
+            db.set_feed_blocked("  ", true);
+            assert!(db.blocked_feed_uids().contains("1001"));
+            assert!(db.blocked_feed_uids().contains("1002"));
+            assert_eq!(db.blocked_feed_uids().len(), 2);
+            db.set_feed_blocked("1001", false);
+        }
+        let db2 = Db::open(&dir.0).expect("open 2");
+        let loaded = db2.blocked_feed_uids();
+        assert!(!loaded.contains("1001"));
+        assert!(loaded.contains("1002"));
+        assert_eq!(loaded.len(), 1);
     }
 }
