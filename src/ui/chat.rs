@@ -2617,7 +2617,7 @@ fn render_empty_pane(
                         .text_color(pal.muted)
                         .child(t(
                             lang,
-                            "Trải nghiệm nhắn tin & gọi điện thế hệ mới\nXử lý bằng GPU gốc, tối ưu hóa RAM và mã hóa dữ liệu trực tiếp.",
+                            "Ứng dụng nhắn tin & gọi điện máy tính viết 100% thuần Rust trên GPUI\nKhông Electron · Không WebView · Tối ưu RAM và mã hóa dữ liệu trực tiếp.",
                             "Next-generation desktop messaging & calling — native GPU rendering, ultra-light memory footprint, and local-first encryption.",
                         )),
                 )

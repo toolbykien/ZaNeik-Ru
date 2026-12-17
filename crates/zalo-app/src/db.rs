@@ -11465,4 +11465,831 @@ mod tests {
     #[test]
     fn crit_06_and_med_02_sync_respects_tombstones_preserves_antirecall_and_blocks_late_undo_overwrite() {
         let dir = TempDir::new("crit06-med02-sync-recall-delete");
-... [truncated for diff preview]
+        let db = Db::open(&dir.0).expect("open db");
+
+        // 1) [MED-02]: Tin gửi lạc quan chỉ có `cli_msg_id` (`msg_id` rỗng/"0"), khi sync về cùng `cli_msg_id`
+        //    PHẢI tự bù `msg_id` + `sender_uid` mà không nhân đôi dòng.
+        assert!(db.cache_message_with_uid(
+            "t1",
+            true,
+            "",
+            "",
+            "Tin gửi lạc quan",
+            1_000,
+            Some("0"),
+            Some("cli_opt_1"),
+            "webchat",
+            "",
+        ));
+        let backfill_batch = vec![SyncMsgRow {
+            direction: "me".into(),
+            sender: String::new(),
+            sender_uid: "999001".into(),
+            text: "Tin gửi lạc quan".into(),
+            ts: 1_005,
+            msg_id: Some("srv_mid_opt_1".into()),
+            cli_msg_id: Some("cli_opt_1".into()),
+            msg_type: "webchat".into(),
+            ..Default::default()
+        }];
+        assert_eq!(db.save_sync_partition_batch("t1", &backfill_batch, None), 0);
+        let h1 = db.history("t1", None, None, 10).unwrap();
+        assert_eq!(h1.len(), 1);
+        assert_eq!(h1[0]["msgId"], "srv_mid_opt_1", "phải backfill msg_id từ sync");
+
+        // 2) [CRIT-06]: Tin đã bị `chat.undo` TUYỆT ĐỐI KHÔNG bị gói tin thường > 31 byte đến trễ ghi đè ngược!
+        assert!(db.cache_message(
+            "t1",
+            "them",
+            "An",
+            "Nội dung gốc dài hơn ba mươi mốt byte trước khi thu hồi",
+            2_000,
+            Some("m_undo_1"),
+            Some("c_undo_1"),
+            "webchat",
+            "",
+        ));
+        assert_eq!(db.recall_messages_by_ids(&["m_undo_1".to_string()]), 1);
+        assert!(!db.cache_message(
+            "t1",
+            "them",
+            "An",
+            "Nội dung gốc dài hơn ba mươi mốt byte đến trễ từ hàng đợi mạng WS",
+            2_000,
+            Some("m_undo_1"),
+            Some("c_undo_1"),
+            "webchat",
+            "",
+        ));
+        let h2 = db.history("t1", None, None, 10).unwrap();
+        let u1 = h2.iter().find(|r| r["msgId"] == "m_undo_1").unwrap();
+        assert_eq!(u1["msg_type"], "chat.undo");
+        assert_eq!(u1["text"], "Tin nhắn đã được thu hồi");
+        assert!(u1["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("trước khi thu hồi"));
+
+        // 3) Out-of-order: lệnh `chat.undo` đến TRƯỚC tin gốc -> khi tin gốc > 31B đến trễ, giữ nguyên
+        //    `chat.undo` nhưng thu nạp nội dung gốc vào `orig_text` cho Anti-Recall!
+        assert!(db.cache_message(
+            "t1",
+            "them",
+            "An",
+            "Tin nhắn đã được thu hồi",
+            3_000,
+            Some("m_undo_first"),
+            Some("c_undo_first"),
+            "chat.undo",
+            r#"{"recalled":true}"#,
+        ));
+        assert!(!db.cache_message(
+            "t1",
+            "them",
+            "An",
+            "Tin gốc bí mật dài hơn 31 byte đến sau gói thu hồi",
+            3_000,
+            Some("m_undo_first"),
+            Some("c_undo_first"),
+            "webchat",
+            "",
+        ));
+        let h3 = db.history("t1", None, None, 10).unwrap();
+        let u2 = h3.iter().find(|r| r["msgId"] == "m_undo_first").unwrap();
+        assert_eq!(u2["msg_type"], "chat.undo");
+        assert_eq!(u2["text"], "Tin nhắn đã được thu hồi");
+        assert!(u2["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("đến sau gói thu hồi"));
+
+        // 4) Sync batch: tôn trọng tombstone đã xoá, thực thi `delete_ids`/`chat.delete` không chèn dòng rác,
+        //    và bảo toàn `orig_text` Anti-Recall cho cả tin cũ trong DB lẫn tin cùng batch!
+        assert!(db.cache_message(
+            "t2",
+            "them",
+            "Bình",
+            "Tin đã xoá cục bộ",
+            1_000,
+            Some("m_tomb"),
+            Some("c_tomb"),
+            "webchat",
+            "",
+        ));
+        assert_eq!(db.delete_messages_by_ids(&["m_tomb".to_string()]), 1);
+
+        assert!(db.cache_message(
+            "t2",
+            "them",
+            "Bình",
+            "Tin sẽ bị sync xoá",
+            2_000,
+            Some("m_to_del"),
+            Some("c_to_del"),
+            "webchat",
+            "",
+        ));
+        assert!(db.cache_message(
+            "t2",
+            "them",
+            "Bình",
+            "Tin cũ trong DB sẽ bị sync thu hồi",
+            3_000,
+            Some("m_db_rec"),
+            Some("c_db_rec"),
+            "webchat",
+            "",
+        ));
+        db.apply_reaction("m_db_rec", "/-heart", "u1", false);
+
+        let batch = vec![
+            // Đã có tombstone -> PHẢI bị chặn!
+            SyncMsgRow {
+                direction: "them".into(),
+                sender: "Bình".into(),
+                text: "Tin đã xoá cục bộ".into(),
+                ts: 1_000,
+                msg_id: Some("m_tomb".into()),
+                cli_msg_id: Some("c_tomb".into()),
+                msg_type: "webchat".into(),
+                ..Default::default()
+            },
+            // Tin mới trong cùng batch bị thu hồi bởi lệnh recall phía dưới -> lưu orig_text!
+            SyncMsgRow {
+                direction: "them".into(),
+                sender: "Bình".into(),
+                text: "Tin cùng batch bị thu hồi".into(),
+                ts: 4_000,
+                msg_id: Some("m_batch_rec".into()),
+                cli_msg_id: Some("c_batch_rec".into()),
+                msg_type: "webchat".into(),
+                ..Default::default()
+            },
+            // Lệnh thu hồi nhắm tới cả `m_db_rec` và `m_batch_rec`
+            SyncMsgRow {
+                direction: "them".into(),
+                sender: "Bình".into(),
+                text: "Tin nhắn đã được thu hồi".into(),
+                ts: 4_500,
+                msg_id: Some("m_undo_notice".into()),
+                msg_type: "chat.undo".into(),
+                recall_ids: vec!["m_db_rec".into(), "m_batch_rec".into()],
+                ..Default::default()
+            },
+            // Lệnh xoá từ sync nhắm tới `m_to_del`
+            SyncMsgRow {
+                direction: "them".into(),
+                sender: "Bình".into(),
+                text: String::new(),
+                ts: 5_000,
+                msg_id: Some("m_del_notice".into()),
+                msg_type: "chat.delete".into(),
+                delete_ids: vec!["m_to_del".into()],
+                ..Default::default()
+            },
+        ];
+        db.save_sync_partition_batch("t2", &batch, None);
+
+        let h_t2 = db.history("t2", None, None, 20).unwrap();
+        assert_eq!(h_t2.len(), 2, "chỉ còn đúng 2 tin đã thu hồi, không có tin xoá hay notice thừa");
+        for item in &h_t2 {
+            assert_eq!(item["msg_type"], "chat.undo");
+            assert_eq!(item["text"], "Tin nhắn đã được thu hồi");
+            assert_eq!(
+                item["reactions"],
+                serde_json::json!({}),
+                "thu hồi phải xoá reactions"
+            );
+            assert!(
+                item["content"].as_str().unwrap_or("").contains("\"orig_text\""),
+                "phải bảo toàn orig_text cho Anti-Recall: {item:?}"
+            );
+        }
+        let non_null_reactions: i64 = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE thread_id = 't2' AND reactions IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(non_null_reactions, 0, "cột SQLite reactions phải về NULL khi thu hồi");
+        assert!(db.is_message_deleted("t2", Some("m_to_del"), None, 2_000));
+    }
+
+    #[test]
+    fn high_05_and_med_04_sender_uid_survives_name_resolution_and_history_keeps_same_ms_album() {
+        let dir = TempDir::new("high05-med04-sender-uid-and-album");
+        let db = Db::open(&dir.0).expect("open db");
+        let gid_alice = "26TNDJ1ISF3GGC0TDTE7B45Q9QNNP4O0";
+
+        assert!(db.cache_message_with_uid(
+            "g_team",
+            false,
+            gid_alice,
+            gid_alice,
+            "Chào nhóm nhé",
+            1_000,
+            Some("m_alice_1"),
+            Some("c_alice_1"),
+            "webchat",
+            "",
+        ));
+
+        // 1) Phân giải tên hiển thị -> `sender` đổi sang tên người, nhưng `sender_uid` giữ nguyên ID!
+        assert_eq!(
+            db.resolve_sender_names(&[(gid_alice.to_string(), "Alice Nguyễn".to_string())]),
+            1
+        );
+        let h1 = db.history("g_team", None, None, 10).unwrap();
+        assert_eq!(h1[0]["sender"], "Alice Nguyễn");
+        assert_eq!(h1[0]["senderUid"], gid_alice);
+
+        // 2) Di trú `globalId -> uid` số -> `sender_uid` nâng cấp sang UID số, `sender` vẫn là `"Alice Nguyễn"`.
+        db.migrate_global_ids(
+            &[(
+                gid_alice.to_string(),
+                "223610310184269999".to_string(),
+                "Alice Nguyễn".to_string(),
+            )],
+            "",
+        );
+        let h2 = db.history("g_team", None, None, 10).unwrap();
+        assert_eq!(h2[0]["sender"], "Alice Nguyễn");
+        assert_eq!(h2[0]["senderUid"], "223610310184269999");
+
+        // 3) [MED-04]: Album 4 ảnh cùng mili-giây `ts = 5000` + 2 tin mới hơn `ts = 6000, 7000`.
+        //    Khi gọi `history(limit = 4)` cắt trúng mốc `ts = 5000`, DB phải tự kéo đủ cả 4 ảnh anh em
+        //    ở `ts = 5000` để trang kế tiếp `before_ts = Some(5000)` không bao giờ làm rơi ảnh album!
+        for idx in 1..=4 {
+            assert!(db.cache_message_with_uid(
+                "g_album",
+                false,
+                "Alice Nguyễn",
+                "223610310184269999",
+                "[Ảnh]",
+                5_000,
+                Some(&format!("alb_{idx}")),
+                Some(&format!("calb_{idx}")),
+                "chat.photo",
+                &format!(r#"{{"href":"https://cdn.zalo/alb_{idx}.jpg"}}"#),
+            ));
+        }
+        for (ts, mid) in [(2_000i64, "older_1"), (6_000, "newer_1"), (7_000, "newer_2")] {
+            assert!(db.cache_message("g_album", "me", "", mid, ts, Some(mid), None, "webchat", ""));
+        }
+
+        let page1 = db.history("g_album", None, None, 4).unwrap();
+        assert_eq!(
+            page1.len(),
+            6,
+            "2 tin mới (7000, 6000) + đủ trọn bộ 4 ảnh cùng mốc ts=5000"
+        );
+        let oldest_ts = page1[0]["ts"].as_i64().unwrap();
+        assert_eq!(oldest_ts, 5_000);
+        let page2 = db.history("g_album", Some(oldest_ts), None, 4).unwrap();
+        assert_eq!(page2.len(), 1);
+        assert_eq!(page2[0]["msgId"], "older_1");
+    }
+
+    #[test]
+    fn high_08_deleted_tombstones_retain_recent_short_ids_above_2000_and_wipe_all_cleans_everything() {
+        let dir = TempDir::new("high08-tombstones-and-wipe");
+        {
+            let db = Db::open(&dir.0).expect("open db");
+            // Chèn và xoá 850 tin -> tạo 850 * 3 = 2.550 khoá tombstone (> ngưỡng cũ 2.000).
+            // Trước đây sort theo độ dài `b.len().cmp(&a.len())` khiến các `msg_id` ngắn mới nhất bị đuổi!
+            let rows: Vec<SyncMsgRow> = (1..=850i64)
+                .map(|i| SyncMsgRow {
+                    direction: "them".into(),
+                    sender: "An".into(),
+                    text: format!("Tin {i}"),
+                    ts: 1_700_000_000_000 + i * 1000,
+                    msg_id: Some(format!("m{i}")),
+                    cli_msg_id: Some(format!("c{i}")),
+                    msg_type: "webchat".into(),
+                    ..Default::default()
+                })
+                .collect();
+            assert_eq!(
+                db.save_sync_partition_batch("t_very_long_thread_identifier_12345", &rows, None),
+                850
+            );
+            let del_ids: Vec<String> = (1..=850).map(|i| format!("m{i}")).collect();
+            assert_eq!(db.delete_messages_by_ids(&del_ids), 850);
+            assert!(db.is_message_deleted(
+                "t_very_long_thread_identifier_12345",
+                Some("m850"),
+                None,
+                0
+            ));
+            assert!(db.is_message_deleted(
+                "t_very_long_thread_identifier_12345",
+                None,
+                Some("c850"),
+                0
+            ));
+        }
+
+        // Mở lại DB và kiểm tra các `msg_id`/`cli_msg_id` ngắn vẫn còn hiệu lực chặn hồi sinh + wipe_all xoá sạch mọi bảng phụ.
+        let db2 = Db::open(&dir.0).expect("reopen db");
+        assert!(
+            db2.is_message_deleted("t_very_long_thread_identifier_12345", Some("m850"), None, 0),
+            "tombstone msg_id ngắn gần nhất phải sống sót qua reopen khi > 2000 mục"
+        );
+        assert!(
+            db2.is_message_deleted("t_very_long_thread_identifier_12345", None, Some("c850"), 0),
+            "tombstone cli_msg_id ngắn gần nhất phải sống sót qua reopen khi > 2000 mục"
+        );
+
+        db2.apply_reaction_ids_action("m_x", "c_x", "act_99", "/-heart", "u1", false);
+        db2.upsert_local_file(&LocalFileRow {
+            file_key: "fk_1".into(),
+            thread_id: "t1".into(),
+            msg_id: "m1".into(),
+            kind: "image".into(),
+            file_name: "a.jpg".into(),
+            local_path: "/tmp/nonexistent.jpg".into(),
+            size_bytes: 123,
+            downloaded_at: 1000,
+            last_accessed_at: 1000,
+        });
+        db2.upsert_msg_status("t1", "u1", 10, 10, 1000);
+        db2.upsert_sync_watermark("p1", "t1", 1, 2, true);
+        assert!(db2.cache_message("t1", "me", "", "hi", 5000, Some("m_hi"), None, "webchat", ""));
+        db2.set_message_hidden("t1", "m_hi", "", 5000, true).unwrap();
+
+        db2.wipe_all().expect("wipe_all");
+
+        assert!(!db2.is_message_deleted(
+            "t_very_long_thread_identifier_12345",
+            Some("m850"),
+            None,
+            0
+        ));
+        assert!(db2.list_local_files().is_empty());
+        assert!(db2.list_msg_status("t1").is_empty());
+        assert!(db2.get_sync_watermarks().is_empty());
+        let leftover: i64 = db2
+            .with_read(|conn| {
+                let a: i64 = conn
+                    .query_row("SELECT COUNT(*) FROM reaction_actions", [], |r| r.get(0))
+                    .unwrap();
+                let b: i64 = conn
+                    .query_row("SELECT COUNT(*) FROM deleted_tombstones", [], |r| r.get(0))
+                    .unwrap();
+                let c: i64 = conn
+                    .query_row("SELECT COUNT(*) FROM messages_fts", [], |r| r.get(0))
+                    .unwrap();
+                a + b + c
+            })
+            .unwrap();
+        assert_eq!(
+            leftover, 0,
+            "wipe_all phải dọn sạch reaction_actions, deleted_tombstones và messages_fts"
+        );
+    }
+
+    #[test]
+    fn user_conversation_updates_never_overwrite_group_or_cloud_name() {
+        let dir = TempDir::new("guard_group_name");
+        let db = Db::open(&dir.0).expect("open");
+        db.remember_group(
+            "777000111222",
+            "Nhóm Cư Dân Phú Đông Premier",
+            "https://avt/phudong.jpg",
+            52,
+        );
+        db.remember_conversation("999000111", "Cloud của tôi", "", "cloud");
+
+        // Giả lập va chạm ID số: hồ sơ cá nhân cố cập nhật cùng ID với nhóm hoặc Cloud.
+        db.update_existing_user_conversation("777000111222", "User Lạ", "https://avt/stranger.jpg");
+        db.confirm_user_conversation("777000111222", "User Lạ 2", "https://avt/stranger2.jpg");
+        db.update_existing_user_conversation("999000111", "Tên Giả", "https://avt/fake.jpg");
+        db.confirm_user_conversation("999000111", "Tên Giả 2", "https://avt/fake2.jpg");
+
+        let rows = db.conversations();
+        let grp = rows.iter().find(|r| r.id == "777000111222").expect("group row");
+        assert_eq!(grp.name, "Nhóm Cư Dân Phú Đông Premier");
+        assert_eq!(grp.avatar, "https://avt/phudong.jpg");
+        assert_eq!(grp.conv_type, "group");
+
+        let cld = rows.iter().find(|r| r.id == "999000111").expect("cloud row");
+        assert_eq!(cld.name, "Cloud của tôi");
+        assert_eq!(cld.conv_type, "cloud");
+    }
+
+    #[test]
+    fn sync_dedupe_queries_always_use_msgid_indexes_without_analyze() {
+        let dir = TempDir::new("sync_eqp_no_analyze");
+        let db = Db::open(&dir.0).expect("open");
+        // DB mới tinh (0 dòng, chưa hề chạy ANALYZE / sqlite_stat1 trống) — vẫn phải chọn
+        // `idx_messages_msgid_only` và `idx_messages_climid_only`, TUYỆT ĐỐI không quét `thread_id`.
+        let plans = db
+            .with_read(|conn| {
+                let mut out = Vec::new();
+                for sql in [
+                    "EXPLAIN QUERY PLAN SELECT id, COALESCE(msg_type,''), COALESCE(content,'') FROM messages WHERE msg_id = ?1 AND msg_id IS NOT NULL AND +thread_id = ?2 LIMIT 1",
+                    "EXPLAIN QUERY PLAN SELECT id, COALESCE(msg_type,''), COALESCE(content,'') FROM messages WHERE cli_msg_id = ?1 AND cli_msg_id IS NOT NULL AND +thread_id = ?2 LIMIT 1",
+                ] {
+                    let mut st = conn.prepare(sql).expect("prep");
+                    let rows: Vec<String> = st
+                        .query_map(rusqlite::params!["12345", "t1"], |r| r.get::<_, String>(3))
+                        .expect("map")
+                        .flatten()
+                        .collect();
+                    out.push(rows.join(" | "));
+                }
+                out
+            })
+            .expect("plans");
+        assert!(
+            plans[0].contains("idx_messages_msgid_only") && !plans[0].contains("idx_messages_thread_ts_id"),
+            "chk_mid phải dùng idx_messages_msgid_only kể cả khi sqlite_stat1 trống, nhận được: {}",
+            plans[0]
+        );
+        assert!(
+            plans[1].contains("idx_messages_climid_only") && !plans[1].contains("idx_messages_thread_ts_id"),
+            "chk_cid phải dùng idx_messages_climid_only kể cả khi sqlite_stat1 trống, nhận được: {}",
+            plans[1]
+        );
+    }
+
+    #[test]
+    fn pause_and_resume_fts5_for_bulk_sync_reindexes_cleanly() {
+        let dir = TempDir::new("bulk_sync_fts_pause");
+        let db = Db::open(&dir.0).expect("open");
+        assert_eq!(db.setting("fts5_ready_v2").as_deref(), Some("1"));
+        db.pause_fts5_for_bulk_sync();
+        assert_eq!(db.setting("fts5_ready_v2").as_deref(), Some("0"));
+        let batch = vec![SyncMsgRow {
+            direction: "in".into(),
+            sender: "An".into(),
+            sender_uid: "u1".into(),
+            text: "Tài liệu dự án ZaNeik tốc độ cao".into(),
+            ts: 1_700_000_000_000,
+            msg_id: Some("m-fts-1".into()),
+            cli_msg_id: Some("c-fts-1".into()),
+            msg_type: "webchat".into(),
+            content: String::new(),
+            recall_ids: Vec::new(),
+            delete_ids: Vec::new(),
+        }];
+        assert_eq!(db.save_sync_partition_batch("t1", &batch, None), 1);
+        assert!(db.run_fts5_backfill_step(100).expect("backfill step"));
+        assert_eq!(db.setting("fts5_ready_v2").as_deref(), Some("1"));
+        let hits = db.search_messages(Some("t1"), "ZaNeik", 10).expect("search");
+        assert_eq!(hits.len(), 1);
+    }
+
+    #[test]
+    fn backfill_reactions_from_ledger_restores_reactions_arriving_before_sync() {
+        let dir = TempDir::new("backfill_reactions_ledger");
+        let db = Db::open(&dir.0).expect("open");
+
+        // 1) Queue 610/611 về trước lúc sync ghi tin nhắn -> lưu vào sổ cái `reaction_actions`.
+        assert!(db.apply_reaction_ids_action("m-rx-1", "c-rx-1", "9001", "/-heart", "u1", false));
+        assert!(db.apply_reaction_ids_action("m-rx-1", "c-rx-1", "9002", "/-heart", "u2", false));
+        assert!(db.apply_reaction_ids_action("m-rx-1", "c-rx-1", "9003", "/-strong", "u3", false));
+
+        // 2) Sau đó `transfer-sync-v2` mới ghi tin nhắn với `reactions = NULL`.
+        let batch = vec![SyncMsgRow {
+            direction: "them".into(),
+            sender: "An".into(),
+            sender_uid: "u1".into(),
+            text: "Tin cũ có 3 cảm xúc".into(),
+            ts: 1_700_000_123_000,
+            msg_id: Some("m-rx-1".into()),
+            cli_msg_id: Some("c-rx-1".into()),
+            msg_type: "webchat".into(),
+            content: String::new(),
+            recall_ids: Vec::new(),
+            delete_ids: Vec::new(),
+        }];
+        assert_eq!(db.save_sync_partition_batch("g1", &batch, None), 1);
+
+        // 3) Hậu kỳ sync gọi backfill -> phải ghép đủ 3 lượt thả cảm xúc vào `messages.reactions`.
+        let fixed = db.backfill_reactions_from_ledger();
+        assert_eq!(fixed, 1);
+
+        let hist = db.history("g1", None, None, 10).expect("history");
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0]["reactions"]["/-heart"].as_array().unwrap().len(), 2);
+        assert_eq!(hist[0]["reactions"]["/-strong"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn batched_sync_watermarks_and_remember_users_persist_in_single_tx() {
+        let dir = TempDir::new("sync_batch_helpers");
+        let db = Db::open(&dir.0).expect("open");
+        db.remember_users_batch(&[
+            ("u1".into(), "An".into()),
+            ("u2".into(), "Bình".into()),
+            ("".into(), "Skip".into()),
+        ]);
+        let names = db.user_names();
+        assert_eq!(names.get("u1").map(String::as_str), Some("An"));
+        assert_eq!(names.get("u2").map(String::as_str), Some("Bình"));
+
+        db.upsert_sync_watermarks_batch(&[
+            ("oneone/A".into(), "u1".into(), 100, 500, false),
+            ("group/B".into(), "g1".into(), 200, 900, true),
+        ]);
+        db.upsert_sync_watermarks_batch(&[("oneone/A".into(), "".into(), 50, 600, true)]);
+        let wms = db.get_sync_watermarks();
+        assert_eq!(wms.get("oneone/A"), Some(&(50, 600, true)));
+        assert_eq!(wms.get("group/B"), Some(&(200, 900, true)));
+    }
+
+    #[test]
+    fn fresh_db_sets_maint_and_opt_flags_so_optimize_is_noop() {
+        let dir = TempDir::new("fresh_db_flags");
+        let db = Db::open(&dir.0).expect("open");
+        assert_eq!(db.setting("db_maint_done_v1").as_deref(), Some("1"));
+        assert_eq!(db.setting("db_opt_v2").as_deref(), Some("1"));
+        // Không chạy lại `optimize_storage_if_needed` (không DROP/CREATE index hay VACUUM) trên DB mới.
+        assert!(db.optimize_storage_if_needed().is_none());
+    }
+
+    #[test]
+    fn bg_read_conn_does_not_block_ui_read_conn() {
+        let dir = TempDir::new("bg_read_isolation");
+        let db = Db::open(&dir.0).expect("open");
+        db.cache_message("t1", "them", "An", "xin chào", 1000, Some("m1"), None, "webchat", "");
+
+        let (tx_hold, rx_hold) = std::sync::mpsc::channel::<()>();
+        let (tx_rel, rx_rel) = std::sync::mpsc::channel::<()>();
+        let db_bg = db.clone();
+        let handle = std::thread::spawn(move || {
+            let _ = db_bg.with_bg_read(|conn| {
+                let _ = tx_hold.send(());
+                let _ = rx_rel.recv_timeout(std::time::Duration::from_secs(3));
+                conn.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get::<_, i64>(0))
+                    .unwrap_or(0)
+            });
+        });
+        rx_hold
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("bg_read_conn acquired");
+
+        // Khi `bg_read_conn` đang bị giữ chặt, `with_read` (UI) vẫn phải hoàn tất tức thì (< 500ms).
+        let t0 = std::time::Instant::now();
+        let hist = db.history("t1", None, None, 10).expect("ui history");
+        assert_eq!(hist.len(), 1);
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(500),
+            "UI read bị chặn bởi bg_read_conn: {:?}",
+            t0.elapsed()
+        );
+
+        let _ = tx_rel.send(());
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn unresolved_sender_ids_global_uses_bounded_subquery_and_dedupes() {
+        let dir = TempDir::new("unresolved_global_plan");
+        let db = Db::open(&dir.0).expect("open");
+        for i in 0..5 {
+            db.cache_message(
+                "g1",
+                "them",
+                "1234567890",
+                "msg",
+                1000 + i,
+                Some(&format!("m{i}")),
+                None,
+                "webchat",
+                "",
+            );
+        }
+        let ids = db.unresolved_sender_ids(None, 50);
+        assert_eq!(ids, vec!["1234567890".to_string()]);
+
+        let plan: String = db
+            .with_bg_read(|conn| {
+                let mut st = conn
+                    .prepare(
+                        "EXPLAIN QUERY PLAN
+                         SELECT DISTINCT cand FROM (
+                             SELECT CASE WHEN sender IS NOT NULL AND sender != '' THEN sender ELSE sender_uid END AS cand
+                             FROM messages
+                             WHERE direction = 'them'
+                               AND ((sender IS NOT NULL AND sender != '') OR sender_uid != '')
+                             ORDER BY ts DESC, id DESC LIMIT 4000
+                         )",
+                    )
+                    .unwrap();
+                st.query_map([], |r| r.get::<_, String>(3))
+                    .unwrap()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            })
+            .unwrap();
+        assert!(
+            plan.contains("idx_messages_ts"),
+            "truy vấn global phải đi qua idx_messages_ts thay vì full scan: {plan}"
+        );
+    }
+
+    #[test]
+    fn save_sync_partition_batch_cancellable_stops_immediately() {
+        let dir = TempDir::new("sync_cancel_batch");
+        let db = Db::open(&dir.0).expect("open");
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let rows = vec![SyncMsgRow {
+            direction: "them".into(),
+            sender: "An".into(),
+            sender_uid: "u1".into(),
+            text: "không được chèn khi đã huỷ".into(),
+            ts: 2000,
+            msg_id: Some("mc1".into()),
+            cli_msg_id: None,
+            msg_type: "webchat".into(),
+            content: String::new(),
+            recall_ids: Vec::new(),
+            delete_ids: Vec::new(),
+        }];
+        let inserted = db.save_sync_partition_batch_cancellable("t1", &rows, None, Some(&cancel));
+        assert_eq!(inserted, 0);
+        assert_eq!(db.count_messages("t1"), 0);
+    }
+
+    #[test]
+    fn interrupt_all_and_switch_to_empty_allows_immediate_dir_delete() {
+        let dir = TempDir::new("logout_wipe_handles");
+        let db = Db::open_for_account(&dir.0, "998877").expect("open account");
+        db.cache_message("t1", "me", "Me", "bye", 3000, Some("mb1"), None, "webchat", "");
+        db.interrupt_all();
+        db.switch_to_empty().expect("switch_to_empty");
+        let acct_dir = dir.0.join("accounts").join("998877");
+        std::fs::remove_dir_all(&acct_dir).expect("xoá sạch thư mục tài khoản sau khi đóng handle");
+        assert!(!acct_dir.exists());
+    }
+
+    #[test]
+    fn latest_preview_and_sender_batch_matches_legacy_methods() {
+        let dir = TempDir::new("merged_preview_sender");
+        let db = Db::open(&dir.0).expect("open");
+        db.remember_user("111222333", "Lan Anh");
+        db.cache_message(
+            "g9",
+            "them",
+            "111222333",
+            "chào cả nhóm",
+            5000,
+            Some("mg9"),
+            None,
+            "webchat",
+            "",
+        );
+        let names = db.user_names();
+        let tids = vec!["g9".to_string()];
+        let (previews, senders) = db.latest_preview_and_sender_batch(&tids, &names);
+        assert_eq!(previews.get("g9").map(|p| p.1.as_str()), Some("chào cả nhóm"));
+        assert_eq!(
+            senders.get("g9"),
+            Some(&(false, "Lan Anh".to_string()))
+        );
+    }
+
+    #[test]
+    fn threads_with_my_messages_uses_partial_covering_index() {
+        let dir = TempDir::new("me_active_thread_idx");
+        let db = Db::open(&dir.0).expect("open");
+        db.cache_message("t_me", "me", "Me", "hi", 1000, Some("m1"), None, "webchat", "");
+        db.cache_message("t_them", "them", "Other", "yo", 1001, Some("m2"), None, "webchat", "");
+        let mine = db.threads_with_my_messages();
+        assert!(mine.contains("t_me"));
+        assert!(!mine.contains("t_them"));
+
+        let plan: Vec<String> = db
+            .with_read(|conn| {
+                let mut st = conn
+                    .prepare(
+                        "EXPLAIN QUERY PLAN SELECT DISTINCT thread_id FROM messages WHERE direction = 'me' AND COALESCE(trashed, 0) = 0",
+                    )
+                    .expect("prepare");
+                let rows = st.query_map([], |r| r.get::<_, String>(3)).expect("query");
+                rows.flatten().collect()
+            })
+            .expect("explain");
+        assert!(
+            plan.iter().any(|line| line.contains("idx_messages_me_active_thread")),
+            "truy vấn threads_with_my_messages phải dùng partial covering index idx_messages_me_active_thread, nhận được: {plan:?}"
+        );
+    }
+
+    #[test]
+    fn conversation_type_and_delete_with_threads_return_exact_affected_threads() {
+        let dir = TempDir::new("conv_type_and_del_threads");
+        let db = Db::open(&dir.0).expect("open");
+        db.update_conversation_last("777888999", "group", "hello", "webchat", 1000, "gm1", "gc1");
+        assert_eq!(db.conversation_type("777888999").as_deref(), Some("group"));
+
+        db.cache_message("777888999", "me", "Me", "hello", 1000, Some("gm1"), Some("gc1"), "webchat", "");
+        let (removed, touched) = db.delete_messages_by_ids_with_threads(&["gm1".to_string()]);
+        assert_eq!(removed, 1);
+        assert_eq!(touched, vec!["777888999".to_string()]);
+    }
+
+    #[test]
+    fn delete_messages_by_ids_preserves_trashed_copy_on_server_echo() {
+        let dir = TempDir::new("preserve_trashed_on_echo");
+        let db = Db::open(&dir.0).expect("open");
+        db.cache_message(
+            "t_trash",
+            "me",
+            "Me",
+            "tin cần giữ trong thùng rác",
+            2000,
+            Some("m_keep"),
+            Some("c_keep"),
+            "webchat",
+            "",
+        );
+        // Người dùng bấm "Xoá chỉ ở phía tôi" -> đánh dấu `trashed = 1` trước khi gọi server.
+        let marked = db
+            .set_message_trashed("t_trash", "m_keep", "c_keep", 0, true)
+            .expect("set_message_trashed");
+        assert_eq!(marked, 1);
+        assert!(db.history("t_trash", None, None, 50).expect("history").is_empty());
+
+        // Server Zalo đẩy echo `chat.delete` -> `delete_messages_by_ids_with_threads`
+        // PHẢI bảo toàn bản sao `trashed = 1` thay vì xoá cứng khỏi SQLite.
+        let (removed, touched) = db.delete_messages_by_ids_with_threads(&["m_keep".to_string()]);
+        assert_eq!(removed, 0);
+        assert_eq!(touched, vec!["t_trash".to_string()]);
+        let trash_items = db.list_hidden_or_trashed_messages(50);
+        assert!(
+            trash_items
+                .iter()
+                .any(|x| x["msg_id"] == "m_keep" && x["trashed"] == true),
+            "bản sao Thùng rác phải còn nguyên sau echo chat.delete"
+        );
+
+        // Khôi phục từ Thùng rác đưa tin nhắn trở lại hội thoại gốc.
+        let restored = db
+            .set_message_trashed("t_trash", "m_keep", "c_keep", 0, false)
+            .expect("restore");
+        assert_eq!(restored, 1);
+        let msgs = db.history("t_trash", None, None, 50).expect("history");
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0]["text"], "tin cần giữ trong thùng rác");
+    }
+
+    #[test]
+    fn permanently_delete_handles_zero_id_and_clear_trash_preserves_hidden_messages() {
+        let dir = TempDir::new("perm_del_and_clear_trash");
+        let db = Db::open(&dir.0).expect("open");
+
+        // Tin chỉ có msg_id="0" -> xoá hẳn bằng fallback (thread_id, ts).
+        db.cache_message("t1", "me", "Me", "zero id msg", 5001, Some("0"), None, "webchat", "");
+        db.set_message_trashed("t1", "0", "", 5001, true).expect("trash zero id");
+        let deleted = db
+            .permanently_delete_trashed_message("t1", "0", "", 5001)
+            .expect("perm delete zero id");
+        assert_eq!(deleted, 1);
+        assert!(db.list_hidden_or_trashed_messages(50).is_empty());
+
+        // Tin bình thường trong thùng rác + tin vừa ẩn vừa thùng rác (hidden=1, trashed=1).
+        db.cache_message("t1", "me", "Me", "trash only", 6001, Some("m_tr"), None, "webchat", "");
+        db.cache_message("t1", "me", "Me", "hidden+trash", 6002, Some("m_ht"), None, "webchat", "");
+        db.set_message_trashed("t1", "m_tr", "", 0, true).expect("trash m_tr");
+        db.set_message_hidden("t1", "m_ht", "", 0, true).expect("hide m_ht");
+        db.set_message_trashed("t1", "m_ht", "", 0, true).expect("trash m_ht");
+
+        // clear_all_trashed_messages chỉ xoá m_tr, KHÔNG xoá m_ht (có hidden=1).
+        let cleared = db
+            .clear_all_trashed_messages()
+            .expect("clear_all_trashed_messages");
+        assert_eq!(cleared, 1);
+        let remaining = db.list_hidden_or_trashed_messages(50);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0]["msg_id"], "m_ht");
+    }
+
+    #[test]
+    fn blocked_feed_uids_persists_across_reopen() {
+        let dir = TempDir::new("blocked_feed_persist");
+        {
+            let db = Db::open(&dir.0).expect("open 1");
+            assert!(db.blocked_feed_uids().is_empty());
+            db.set_feed_blocked("1001", true);
+            db.set_feed_blocked("1002", true);
+            db.set_feed_blocked("  ", true);
+            assert!(db.blocked_feed_uids().contains("1001"));
+            assert!(db.blocked_feed_uids().contains("1002"));
+            assert_eq!(db.blocked_feed_uids().len(), 2);
+            db.set_feed_blocked("1001", false);
+        }
+        let db2 = Db::open(&dir.0).expect("open 2");
+        let loaded = db2.blocked_feed_uids();
+        assert!(!loaded.contains("1001"));
+        assert!(loaded.contains("1002"));
+        assert_eq!(loaded.len(), 1);
+    }
+}
