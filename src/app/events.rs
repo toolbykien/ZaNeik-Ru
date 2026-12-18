@@ -145,6 +145,66 @@ pub fn start_periodic_refresh(store: Entity<AppStore>, cx: &mut App) {
     .detach();
 }
 
+/// Kiểm tra nhanh kết nối Internet ở luồng nền Tokio (không chặn luồng UI):
+/// ưu tiên cổng HTTPS `chat.zalo.me:443`, dự phòng `1.1.1.1:443` nếu DNS Zalo phản hồi chậm.
+async fn probe_internet_reachable() -> bool {
+    if tokio::time::timeout(
+        Duration::from_millis(2200),
+        tokio::net::TcpStream::connect(("chat.zalo.me", 443)),
+    )
+    .await
+    .is_ok_and(|r| r.is_ok())
+    {
+        return true;
+    }
+    tokio::time::timeout(
+        Duration::from_millis(1800),
+        tokio::net::TcpStream::connect(("1.1.1.1", 443)),
+    )
+    .await
+    .is_ok_and(|r| r.is_ok())
+}
+
+/// Theo dõi trạng thái kết nối Internet liên tục từ lúc khởi động:
+/// - Mất mạng (lúc vừa mở app hoặc đang dùng): ghim thanh thông báo mất kết nối trên đầu ứng dụng.
+/// - Có mạng trở lại: hiện thông báo kết nối lại trong 5 giây rồi tự tắt và đồng bộ lại danh sách hội thoại.
+pub fn start_network_monitor(store: Entity<AppStore>, cx: &mut App) {
+    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let mut first = true;
+        loop {
+            if !first {
+                let is_offline = store.read_with(cx, |s, _| {
+                    s.network_banner == super::store::NetworkBannerState::Offline
+                });
+                let wait = if is_offline {
+                    Duration::from_secs(3)
+                } else {
+                    Duration::from_secs(5)
+                };
+                cx.background_executor().timer(wait).await;
+            }
+            first = false;
+            let reachable = spawn_bg(probe_internet_reachable()).await.unwrap_or(true);
+            if reachable {
+                let recovered = store.update(cx, |s, cx| s.set_network_online(cx));
+                if recovered {
+                    let logged_in = store.read_with(cx, |s, _| s.logged_in);
+                    if logged_in {
+                        load_threads_async(store.clone(), cx).await;
+                    }
+                }
+            } else {
+                store.update(cx, |s, cx| s.set_network_offline(cx));
+            }
+        }
+    })
+    .detach();
+}
+
 /// Khôi phục phiên lúc mở app:
 /// - Đọc góc xoay media đã lưu
 /// - Gọi `api::restore()`
@@ -152,6 +212,7 @@ pub fn start_periodic_refresh(store: Entity<AppStore>, cx: &mut App) {
 /// - Nếu chưa đăng nhập: tự tạo mã QR đăng nhập.
 pub fn boot_session(store: Entity<AppStore>, cx: &mut App) {
     system::note_boot();
+    start_network_monitor(store.clone(), cx);
     let saved_rot = chat_actions::load_media_rot_from_disk();
     if !saved_rot.is_empty() {
         store.update(cx, |s, cx| {
@@ -1601,6 +1662,11 @@ fn handle_post_sync_or_reconnect(
     is_ws_reconnect: bool,
     cx: &mut App,
 ) {
+    if is_ws_reconnect {
+        store.update(cx, |s, cx| {
+            let _ = s.set_network_online(cx);
+        });
+    }
     let (logged_in, sess_gen) = {
         let s = store.read(cx);
         (s.logged_in, s.session_gen)

@@ -15,6 +15,18 @@ use crate::i18n::Lang;
 use crate::system;
 use crate::system::window_state::ShellSettings;
 
+/// Trạng thái thanh thông báo kết nối Internet ghim trên đầu ứng dụng.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum NetworkBannerState {
+    /// Đang có kết nối mạng bình thường — ẩn thanh thông báo.
+    #[default]
+    Online,
+    /// Mất kết nối Internet — ghim cố định trên đầu ứng dụng cho tới khi có mạng lại.
+    Offline,
+    /// Vừa có mạng trở lại — hiện thông báo xanh trong 5 giây rồi tự động tắt.
+    Reconnected,
+}
+
 pub const MSG_WINDOW_MAX: usize = 200;
 pub const MSG_WINDOW_KEEP: usize = 160;
 pub const GROUP_INFO_CACHE_CAP: usize = 64;
@@ -130,10 +142,12 @@ pub struct AppStore {
     pub react_more_open: bool,
     pub alias: String,
 
-    // --- Toast ---
+    // --- Toast & trạng thái kết nối Internet ---
     pub toast: String,
     pub toast_error: bool,
     pub toast_seq: u64,
+    pub network_banner: NetworkBannerState,
+    pub network_banner_seq: u64,
 
     // --- Picker: Sticker / Emoji / GIF ---
     pub sticker_open: bool,
@@ -444,6 +458,8 @@ impl AppStore {
             toast: String::new(),
             toast_error: false,
             toast_seq: 0,
+            network_banner: NetworkBannerState::Online,
+            network_banner_seq: 0,
             sticker_open: false,
             pick_tab: 0,
             sticker_kw: String::new(),
@@ -1545,9 +1561,50 @@ impl AppStore {
         self.label_manager_open = false;
     }
 
+    /// Ghim thanh cảnh báo mất kết nối Internet lên đầu ứng dụng cho tới khi có mạng trở lại.
+    pub fn set_network_offline(&mut self, cx: &mut Context<Self>) {
+        if self.network_banner == NetworkBannerState::Offline {
+            return;
+        }
+        self.network_banner = NetworkBannerState::Offline;
+        self.network_banner_seq = self.network_banner_seq.wrapping_add(1);
+        cx.notify();
+    }
+
+    /// Đánh dấu đã có Internet trở lại: nếu trước đó đang mất mạng thì hiện thanh thông báo
+    /// "Đã kết nối lại Internet" trong đúng 5 giây rồi tự động tắt.
+    pub fn set_network_online(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.network_banner != NetworkBannerState::Offline {
+            return false;
+        }
+        self.network_banner = NetworkBannerState::Reconnected;
+        self.network_banner_seq = self.network_banner_seq.wrapping_add(1);
+        let seq = self.network_banner_seq;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(5))
+                .await;
+            let _ = this.update(cx, |store, cx| {
+                if store.network_banner_seq == seq
+                    && store.network_banner == NetworkBannerState::Reconnected
+                {
+                    store.network_banner = NetworkBannerState::Online;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        true
+    }
+
     pub fn show_toast(&mut self, msg: impl Into<String>, error: bool, cx: &mut Context<Self>) {
+        let raw = msg.into();
+        if error && is_network_error(&raw) {
+            self.set_network_offline(cx);
+        }
         let lang = self.lang();
-        self.toast = sanitize_toast_message(msg.into(), error, lang);
+        self.toast = sanitize_toast_message(raw, error, lang);
         self.toast_error = error;
         self.toast_seq = self.toast_seq.wrapping_add(1);
         let started = self.toast_seq;

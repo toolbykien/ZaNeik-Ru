@@ -621,7 +621,7 @@ fn schedule_media_notify(store: &Entity<AppStore>, key: String, cx: &mut AsyncAp
         loop {
             MEDIA_NOTIFY_DIRTY.store(false, std::sync::atomic::Ordering::SeqCst);
             cx.background_executor()
-                .timer(std::time::Duration::from_millis(24))
+                .timer(std::time::Duration::from_millis(8))
                 .await;
             let _ = weak.update(cx, |s, cx| {
                 s.media_cache_rev = s.media_cache_rev.wrapping_add(1);

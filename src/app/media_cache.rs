@@ -859,6 +859,78 @@ pub fn request_image(
     request_image_inner(src, width, rotate_deg, false, on_ready)
 }
 
+/// Giải mã song song tối đa 36 avatar (128px) từ cache đĩa cục bộ vào RAM trên blocking pool
+/// trước khung hình đầu tiên, giúp sidebar & rail hiện đầy đủ ảnh ngay khi mở app mà không bị pop-in.
+pub fn prewarm_cached_avatars_sync(srcs: &[String]) {
+    let mut seen = std::collections::HashSet::new();
+    let mut pending: Vec<String> = Vec::new();
+    for raw in srcs {
+        if pending.len() >= 36 {
+            break;
+        }
+        let src = raw.trim();
+        if src.is_empty() || !seen.insert(src.to_string()) {
+            continue;
+        }
+        if get_cached_avatar(src, 128).is_some() {
+            continue;
+        }
+        pending.push(src.to_string());
+    }
+    if pending.is_empty() {
+        return;
+    }
+
+    let workers = pending.len().min(4);
+    let chunk_size = pending.len().div_ceil(workers);
+    let decoded_batch: Vec<(String, Arc<RenderImage>)> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for chunk in pending.chunks(chunk_size) {
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::with_capacity(chunk.len());
+                for src in chunk {
+                    let bytes = if src.starts_with("http://")
+                        || src.starts_with("https://")
+                        || src.starts_with("zasset://")
+                        || src.starts_with("/zasset/")
+                    {
+                        api::photo_thumb_cached_bytes_sync(src)
+                    } else {
+                        let path = src.strip_prefix("file://").unwrap_or(src);
+                        std::fs::read(path).ok()
+                    };
+                    let Some(bytes) = bytes else { continue };
+                    if let Some(img) = decode_bytes_to_render_image_sized_inner(&bytes, 128, 0, true)
+                    {
+                        let key = make_key(src, 128, 0, true);
+                        local.push((key, img));
+                    }
+                }
+                local
+            }));
+        }
+        let mut all = Vec::with_capacity(pending.len());
+        for h in handles {
+            if let Ok(part) = h.join() {
+                all.extend(part);
+            }
+        }
+        all
+    });
+
+    if decoded_batch.is_empty() {
+        return;
+    }
+    let mut dropped = Vec::new();
+    if let Ok(mut g) = cache().lock() {
+        for (key, img) in decoded_batch {
+            g.failed.remove(&key);
+            g.avatars.insert(key, img, next_tick(), &mut dropped);
+        }
+    }
+    enqueue_drops(dropped);
+}
+
 /// Đảm bảo ảnh đại diện được tải & cắt vuông 1:1 bất đồng bộ trên Tokio pool.
 pub fn request_avatar_image(
     src: String,

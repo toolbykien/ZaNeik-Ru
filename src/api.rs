@@ -117,7 +117,7 @@ pub struct Thread {
     pub pin_protected: bool,
 }
 
-#[derive(Clone, PartialEq, Debug, Default)]
+#[derive(Clone, PartialEq, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct ConvLabel {
     pub id: i64,
     pub text: String,
@@ -125,7 +125,7 @@ pub struct ConvLabel {
     pub conversations: Vec<String>,
 }
 
-#[derive(Clone, PartialEq, Debug, Default)]
+#[derive(Clone, PartialEq, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct LabelState {
     pub version: i64,
     pub labels: Vec<ConvLabel>,
@@ -664,10 +664,21 @@ fn labels_cache() -> &'static Mutex<LabelState> {
 }
 
 pub fn cached_labels() -> LabelState {
-    labels_cache()
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default()
+    if let Ok(mut g) = labels_cache().lock() {
+        if !g.labels.is_empty() {
+            return g.clone();
+        }
+        if let Some(saved) = core()
+            .db
+            .setting("server_conv_labels")
+            .and_then(|raw| serde_json::from_str::<LabelState>(&raw).ok())
+            .filter(|st| !st.labels.is_empty())
+        {
+            *g = saved.clone();
+            return saved;
+        }
+    }
+    LabelState::default()
 }
 
 fn default_label_palette() -> Vec<ConvLabel> {
@@ -797,6 +808,12 @@ pub fn threads_local_instant() -> Vec<Thread> {
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
     let muted_set = core().db.server_muted_ids();
+    let archived_set = core().db.server_archived_ids();
+    let hidden_set = core().db.server_hidden_ids();
+    let pin_order_ids = core().db.server_pin_order_ids();
+    let local_pin_ids: std::collections::HashSet<String> =
+        core().thread_pin_ids().into_iter().collect();
+    let label_state = cached_labels();
     let ids: Vec<String> = convs
         .iter()
         .filter(|r| !r.id.trim().is_empty() && r.id != "0")
@@ -875,6 +892,27 @@ pub fn threads_local_instant() -> Vec<Thread> {
                 .unwrap_or((false, String::new()));
             let has_my_msg = last_mine || my_msg_threads.contains(&r.id);
             let alias_val = alias.unwrap_or_default();
+            let pin_order = if r.pinned {
+                pin_order_ids.iter().position(|p| {
+                    p == &r.id
+                        || p.strip_prefix('u')
+                            .or_else(|| p.strip_prefix('g'))
+                            .is_some_and(|rest| rest == r.id)
+                })
+            } else {
+                None
+            };
+            let archived = archived_set.contains(&r.id);
+            let hidden = r.hidden || hidden_set.contains(&r.id);
+            let pin_protected = local_pin_ids.contains(&r.id);
+            let prefix = if is_group { "g" } else { "u" };
+            let prefixed = format!("{prefix}{}", r.id);
+            let mut label_ids = Vec::new();
+            for lb in &label_state.labels {
+                if lb.conversations.iter().any(|c| c == &r.id || c == &prefixed) {
+                    label_ids.push(lb.id);
+                }
+            }
             Thread {
                 id: r.id,
                 name,
@@ -891,17 +929,17 @@ pub fn threads_local_instant() -> Vec<Thread> {
                 last_ts,
                 presence: String::new(),
                 pinned: r.pinned,
-                pin_order: None,
+                pin_order,
                 muted,
-                hidden: r.hidden,
-                archived: false,
+                hidden,
+                archived,
                 last_mine,
                 has_my_msg,
                 last_sender,
-                label_ids: Vec::new(),
+                label_ids,
                 member: r.member_count,
                 last_reaction: None,
-                pin_protected: false,
+                pin_protected,
             }
         })
         .collect();
@@ -977,6 +1015,8 @@ async fn threads_inner() -> Result<Vec<Thread>, String> {
         .ok()
         .map(|v| extract_id_list(&v, &["ids", "items", "conversations", "threads", "data"]));
 
+    let hidden_ok = parsed_hidden.is_some();
+    let archived_ok = parsed_archived.is_some();
     // Giữ bản gần nhất theo `me_uid` nếu các API phụ (pin / hidden / archived / labels) tạm lỗi
     // để tránh hàng loạt thẻ trên sidebar bị nháy mất ghim, mất nhãn màu hoặc nhảy tab.
     let (pin_ids, hidden_ids, archived_ids) = if let Ok(mut g) = aux_lock.lock() {
@@ -988,20 +1028,32 @@ async fn threads_inner() -> Result<Vec<Thread>, String> {
         }
         if let Some(v) = parsed_hidden {
             g.2 = v;
+        } else if g.2.is_empty() {
+            g.2 = core().db.server_hidden_ids().into_iter().collect();
         }
         if let Some(v) = parsed_archived {
             g.3 = v;
+        } else if g.3.is_empty() {
+            // Khi mở app ngoại tuyến hoặc API archived tạm lỗi ở lần gọi đầu, nạp lại danh sách đã lưu cục bộ.
+            g.3 = core().db.server_archived_ids().into_iter().collect();
         }
         (g.1.clone(), g.2.clone(), g.3.clone())
     } else {
         (
             parsed_pins.unwrap_or_default(),
-            parsed_hidden.unwrap_or_default(),
-            parsed_archived.unwrap_or_default(),
+            parsed_hidden.unwrap_or_else(|| core().db.server_hidden_ids().into_iter().collect()),
+            parsed_archived
+                .unwrap_or_else(|| core().db.server_archived_ids().into_iter().collect()),
         )
     };
     if pins_ok {
         core().sync_pinned_flags(&pin_ids);
+    }
+    if hidden_ok {
+        core().db.sync_hidden_flags(&hidden_ids);
+    }
+    if archived_ok {
+        core().db.sync_archived_ids(&archived_ids);
     }
     // Trạng thái tắt thông báo đã được `core().threads()` đồng bộ chuẩn (lọc hết hạn +
     // chuẩn hoá id) vào `v["muted"]` và `db.server_muted_ids()`.
@@ -1013,16 +1065,22 @@ async fn threads_inner() -> Result<Vec<Thread>, String> {
             if let Ok(mut g) = labels_cache().lock() {
                 *g = st.clone();
             }
+            if let Ok(json_str) = serde_json::to_string(&st) {
+                core().db.set_setting("server_conv_labels", &json_str);
+            }
             st
         }
-        Err(_) => labels_cache()
-            .lock()
-            .ok()
-            .map(|g| g.clone())
-            .unwrap_or_else(|| LabelState {
-                version: 0,
-                labels: default_label_palette(),
-            }),
+        Err(_) => {
+            let cached = cached_labels();
+            if cached.labels.is_empty() {
+                LabelState {
+                    version: 0,
+                    labels: default_label_palette(),
+                }
+            } else {
+                cached
+            }
+        }
     };
     // Mật mã ẩn cục bộ (4 chữ số): hội thoại ẩn có mật mã mới hiện ở search.
     let local_pin_ids: std::collections::HashSet<String> = core()
@@ -2933,12 +2991,23 @@ pub async fn send_text_full(
     Ok(sent_ids(&v))
 }
 
+pub fn cancel_pending_text(client_id: i64) {
+    core().cancel_pending_text(client_id);
+}
+
+pub fn is_pending_text_cancelled(client_id: i64) -> bool {
+    core().is_pending_text_cancelled(client_id)
+}
+
 pub async fn send_pending_text(
     text: &str,
     pending: &PendingText,
 ) -> Result<(String, bool), String> {
     if current_session_gen() != pending.session_gen {
         return Err("Phiên đăng nhập đã thay đổi".into());
+    }
+    if is_pending_text_cancelled(pending.client_id) {
+        return Err("Tin nhắn đã bị huỷ".into());
     }
     let (v, without_quote) = core()
         .send_text_with_id(
@@ -4971,7 +5040,7 @@ fn thread_from_value(v: &Value, pin_ids: &[String], mute_ids: &[String]) -> Thre
 
 /// Dữ liệu người dùng hiện tại, nạp từ `me-v2`. Mặc định rỗng — UI tự fallback
 /// chữ cái đầu, không dùng ảnh/uid làm tên.
-#[derive(Clone, PartialEq, Debug, Default)]
+#[derive(Clone, PartialEq, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct MeProfile {
     pub uid: String,
     pub global: String,
@@ -5002,10 +5071,27 @@ pub fn me_profile_from(v: &Value) -> MeProfile {
     }
 }
 
+/// Đọc hồ sơ cá nhân đã lưu gần nhất từ SQLite để Rail hiện ngay avatar & tên khi mở app.
+pub fn cached_me_profile() -> Option<MeProfile> {
+    core()
+        .db
+        .setting("cached_me_profile")
+        .and_then(|raw| serde_json::from_str::<MeProfile>(&raw).ok())
+        .filter(|m| !m.uid.is_empty() || !m.name.is_empty() || !m.avatar.is_empty())
+}
+
 pub async fn own_profile() -> MeProfile {
     match core().own_profile().await {
-        Ok(v) => me_profile_from(&v),
-        Err(_) => MeProfile::default(),
+        Ok(v) => {
+            let me = me_profile_from(&v);
+            if !me.uid.is_empty() || !me.name.is_empty() || !me.avatar.is_empty() {
+                if let Ok(json_str) = serde_json::to_string(&me) {
+                    core().db.set_setting("cached_me_profile", &json_str);
+                }
+            }
+            me
+        }
+        Err(_) => cached_me_profile().unwrap_or_default(),
     }
 }
 
@@ -6850,6 +6936,24 @@ pub fn thumbs_dir() -> Option<std::path::PathBuf> {
 /// Lấy byte ảnh gốc tối ưu tốc độ (zero re-encode) từ cache đĩa hoặc tải qua `AppCore::photo_raw`.
 /// Tham số `_width` giữ nguyên chữ ký tương thích; việc scale theo cỡ đích do `media_cache` thực hiện
 /// 1 lượt duy nhất trong RAM (và giữ 100% độ phân giải gốc khi `width == 0`).
+/// Đọc tức thì ảnh đã có sẵn trên đĩa (`thumbs/` hoặc `zasset://`) mà không gọi mạng.
+pub fn photo_thumb_cached_bytes_sync(url: &str) -> Option<Vec<u8>> {
+    let url = url.trim();
+    if url.is_empty() || url.split('?').next().unwrap_or(url).ends_with("/default") {
+        return None;
+    }
+    if let Some(name) = url
+        .strip_prefix("zasset://localhost/thumb/")
+        .or_else(|| url.strip_prefix("/zasset/thumb/"))
+    {
+        return thumbs_dir().and_then(|dir| std::fs::read(dir.join(name)).ok());
+    }
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return None;
+    }
+    core().photo_raw_cached_sync(url)
+}
+
 pub async fn photo_thumb_bytes(url: &str, _width: u32) -> Option<Vec<u8>> {
     let url = url.trim();
     if url.is_empty() || url.split('?').next().unwrap_or(url).ends_with("/default") {

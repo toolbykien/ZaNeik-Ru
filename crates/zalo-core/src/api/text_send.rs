@@ -59,7 +59,17 @@ async fn send(
                         "Không kết nối được để gửi tin nhắn".into(),
                     ));
                 };
-                tokio::time::sleep(Duration::from_secs(secs)).await;
+                // Chia nhỏ giấc ngủ 250ms để phản ứng tức thì nếu người dùng xoá/huỷ tin
+                // hoặc đổi phiên trong lúc đang chờ có mạng trở lại.
+                let mut remain_ms = secs.saturating_mul(1000);
+                while remain_ms > 0 {
+                    let step = remain_ms.min(250);
+                    tokio::time::sleep(Duration::from_millis(step)).await;
+                    remain_ms -= step;
+                    if !current() {
+                        return Err(ZaloApiError::Message("Tin nhắn đã bị huỷ".into()));
+                    }
+                }
             }
             result => return Ok(result?),
         }

@@ -1318,19 +1318,14 @@ impl SidebarView {
             div()
                 .size(px(22.0))
                 .rounded_full()
-                .bg(hexa(0xf59e0b, if pal.is_dark { 0.16 } else { 0.14 }))
-                .shadow(vec![BoxShadow {
-                    color: hexa(0xf59e0b, if pal.is_dark { 0.52 } else { 0.38 }),
-                    offset: point(px(0.0), px(0.0)),
-                    blur_radius: px(8.0),
-                    spread_radius: px(0.0),
-                    inset: false,
-                }])
+                .bg(hexa(0xf59e0b, if pal.is_dark { 0.20 } else { 0.12 }))
+                .border_1()
+                .border_color(hexa(0xf59e0b, if pal.is_dark { 0.24 } else { 0.22 }))
                 .flex()
                 .items_center()
                 .justify_center()
                 .flex_shrink_0()
-                .child(icon(IconKind::Search, 13.5, pal.amber))
+                .child(icon(IconKind::Search, 13.0, pal.amber.opacity(0.82)))
                 .into_any_element()
         } else {
             div()

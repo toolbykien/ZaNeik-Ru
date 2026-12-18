@@ -377,6 +377,43 @@ impl AppCore {
     ///   nhờ lưu nguyên byte nén gốc thay vì giải mã → resize Lanczos3 → nén lại PNG 5MB.
     /// - Ảnh định dạng lạ (`.jxl` / `.avif` / `.heic`) được giải mã 1 lần rồi lưu dạng Fast-PNG.
     /// - Khử trùng đồng thời per-URL để tránh tải trùng khi nhiều widget cùng yêu cầu.
+    /// Đọc tức thì ảnh đã có sẵn trong thư mục cache cục bộ (`thumbs/`) mà không gọi mạng.
+    /// Dùng để prewarm avatar hiển thị ngay khung hình đầu khi mở app.
+    pub fn photo_raw_cached_sync(&self, url: &str) -> Option<Vec<u8>> {
+        let parsed = url::Url::parse(url).ok()?;
+        if parsed.scheme() != "https"
+            || !photo_host_allowed(parsed.host_str().unwrap_or(""))
+            || parsed.path().ends_with("/default")
+        {
+            return None;
+        }
+        let dir = self.account_thumbs_dir();
+        let legacy_dir = self.data_dir.join("thumbs");
+        let key = cache_key(url, 0);
+        let legacy_key = legacy_cache_key(url, 0);
+        for cand in [
+            dir.join(format!("{key}-orig.bin")),
+            dir.join(format!("{legacy_key}-orig.bin")),
+        ] {
+            if let Ok(bytes) = std::fs::read(&cand) {
+                if !bytes.is_empty() {
+                    return Some(bytes);
+                }
+            }
+        }
+        if legacy_dir != dir {
+            for k in [&key, &legacy_key] {
+                let legacy_path = legacy_dir.join(format!("{k}-orig.bin"));
+                if let Ok(bytes) = std::fs::read(&legacy_path) {
+                    if !bytes.is_empty() {
+                        return Some(bytes);
+                    }
+                }
+            }
+        }
+        None
+    }
+
     pub async fn photo_raw(&self, url: &str) -> Result<Vec<u8>, String> {
         let parsed = url::Url::parse(url).map_err(|e| e.to_string())?;
         if parsed.scheme() != "https" {

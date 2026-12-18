@@ -102,6 +102,9 @@ pub struct AppCore {
     pub(crate) friends_fetch_lock: Arc<tokio::sync::Mutex<()>>,
     /// Cache dùng chung (TTL 45s) cho `/api/social/friend/onlines`.
     pub(crate) onlines_cache: Arc<Mutex<Option<(std::time::Instant, Value)>>>,
+    /// Tập `client_id` của các tin nhắn tạm (`pending-*`) đã bị người dùng xoá/huỷ
+    /// trước khi gửi thành công lên server — chặn tuyệt đối việc gửi lại khi có mạng.
+    cancelled_pending_texts: Arc<Mutex<std::collections::HashSet<i64>>>,
     /// Cờ nhận diện tài khoản đã chuyển sang `task.chat.zalo.me` (`board-wpa` trả `-69`).
     pub(crate) board_migrated: Arc<AtomicBool>,
 }
@@ -157,6 +160,7 @@ impl AppCore {
             friends_raw_cache: Arc::new(Mutex::new(None)),
             friends_fetch_lock: Arc::new(tokio::sync::Mutex::new(())),
             onlines_cache: Arc::new(Mutex::new(None)),
+            cancelled_pending_texts: Arc::new(Mutex::new(std::collections::HashSet::new())),
             board_migrated: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -274,9 +278,36 @@ impl AppCore {
         self.db.sync_pinned_flags(pinned_ids);
     }
 
+    /// Đánh dấu một tin nhắn tạm (`client_id`) đã bị người dùng xoá/huỷ để huỷ mọi vòng retry gửi mạng.
+    pub fn cancel_pending_text(&self, client_id: i64) {
+        if client_id == 0 {
+            return;
+        }
+        if let Ok(mut set) = self.cancelled_pending_texts.lock() {
+            if set.len() > 2048 {
+                set.clear();
+            }
+            set.insert(client_id);
+        }
+    }
+
+    /// Kiểm tra `client_id` có nằm trong danh sách tin nhắn tạm đã bị xoá/huỷ hay không.
+    pub fn is_pending_text_cancelled(&self, client_id: i64) -> bool {
+        if client_id == 0 {
+            return false;
+        }
+        self.cancelled_pending_texts
+            .lock()
+            .map(|set| set.contains(&client_id))
+            .unwrap_or(false)
+    }
+
     /// Xoá toàn bộ cache trong RAM + HTTP cookie store khi đổi tài khoản / đăng xuất.
     pub fn reset_account_caches(&self) {
         self.invalidate_friends_cache();
+        if let Ok(mut set) = self.cancelled_pending_texts.lock() {
+            set.clear();
+        }
         if let Ok(mut m) = self.upload_waiters.lock() {
             m.clear();
         }

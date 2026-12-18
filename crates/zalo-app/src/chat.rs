@@ -1338,6 +1338,9 @@ impl AppCore {
         styles: Option<Value>,
     ) -> Result<(Value, bool), String> {
         let parts = self.session_parts()?;
+        if self.is_pending_text_cancelled(client_id) {
+            return Err("Tin nhắn đã bị huỷ".to_string());
+        }
         let guard = self.session_guard_for_uid(parts.uid.clone());
         let my_uid = parts.uid.clone();
         let mut ctx: Context = parts.ctx;
@@ -1370,7 +1373,7 @@ impl AppCore {
                 .unwrap_or_else(|| fallback_host.to_string());
             let result =
                 zalo_core::api::post_text(&ctx, &secret, &host, path, &payload, &cookies, || {
-                    self.check_session_guard(&guard)
+                    self.check_session_guard(&guard) && !self.is_pending_text_cancelled(client_id)
                 })
                 .await;
             if quote.as_ref().is_some_and(|q| !q.is_null()) && quote_rejected(&result) {
@@ -3615,7 +3618,7 @@ impl AppCore {
             "version": cur_ver + 1,
             "imei": parts.imei,
         });
-        zalo_core::api::pc_post(
+        let res = zalo_core::api::pc_post(
             &ctx,
             &parts.secret,
             &host,
@@ -3624,7 +3627,9 @@ impl AppCore {
             Some(&parts.cookies),
         )
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+        self.db.set_thread_archived_local(thread_id, archived);
+        Ok(res)
     }
 
     /// Danh sách thẻ phân loại hội thoại (`convlabel/get`).

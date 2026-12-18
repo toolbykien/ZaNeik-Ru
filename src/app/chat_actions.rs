@@ -722,23 +722,66 @@ pub fn hydrate_threads_local_instant(store: Entity<AppStore>, cx: &mut App) {
 }
 
 pub async fn hydrate_threads_local_instant_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
-    let (skip, sess_gen) = cx.update(|cx| {
+    let (skip, sess_gen, me_avatar) = cx.update(|cx| {
         let s = store.read(cx);
-        (!s.logged_in || !s.threads.is_empty(), s.session_gen)
+        (
+            !s.logged_in || !s.threads.is_empty(),
+            s.session_gen,
+            s.me.avatar.clone(),
+        )
     });
     if skip {
         return;
     }
-    let (mut local, blocked_feed, aliases_opt) = match spawn_bg(async {
+    let (mut local, blocked_feed, aliases_opt, cached_me) = match spawn_bg(async move {
         let local = api::threads_local_instant_async().await;
         let blocked = api::blocked_feed_uids_async().await;
-        let aliases = tokio::task::spawn_blocking(api::user_aliases).await.ok();
-        (local, blocked, aliases)
+        let (aliases, cached_me) = tokio::task::spawn_blocking(|| {
+            (api::user_aliases(), api::cached_me_profile())
+        })
+        .await
+        .unwrap_or_else(|_| (HashMap::new(), None));
+        let aliases = if aliases.is_empty() { None } else { Some(aliases) };
+        // Giải mã song song sẵn avatar từ cache đĩa cục bộ vào RAM (không gọi mạng) trước khi vẽ frame đầu
+        // để thanh Rail & danh sách hội thoại hiện ảnh ngay lập tức, không bị chớp hiện chậm.
+        let mut avatar_urls: Vec<String> = Vec::with_capacity(36);
+        let eff_me_avatar = if !me_avatar.trim().is_empty() {
+            me_avatar
+        } else {
+            cached_me
+                .as_ref()
+                .map(|m| m.avatar.clone())
+                .unwrap_or_default()
+        };
+        if !eff_me_avatar.trim().is_empty() {
+            avatar_urls.push(eff_me_avatar);
+        }
+        for th in local.iter().filter(|t| !t.hidden && !t.archived).take(24) {
+            if !th.avatar.trim().is_empty() {
+                avatar_urls.push(th.avatar.clone());
+            } else if th.group {
+                for ma in th.member_avatars.iter().take(3) {
+                    if !ma.trim().is_empty() {
+                        avatar_urls.push(ma.clone());
+                    }
+                }
+            }
+        }
+        if !avatar_urls.is_empty() {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(250),
+                tokio::task::spawn_blocking(move || {
+                    super::media_cache::prewarm_cached_avatars_sync(&avatar_urls);
+                }),
+            )
+            .await;
+        }
+        (local, blocked, aliases, cached_me)
     })
     .await
     {
-        Ok(triple) => triple,
-        Err(_) => (Vec::new(), std::collections::HashSet::new(), None),
+        Ok(quad) => quad,
+        Err(_) => (Vec::new(), std::collections::HashSet::new(), None, None),
     };
     if local.is_empty() && blocked_feed.is_empty() {
         if let Some(aliases) = aliases_opt.filter(|m| !m.is_empty()) {
@@ -769,6 +812,14 @@ pub async fn hydrate_threads_local_instant_async(store: Entity<AppStore>, cx: &m
         store.update(cx, |s, cx| {
             s.conv_labels = labels;
             s.blocked_feed_uids = blocked_feed;
+            if let Some(me) = cached_me {
+                if s.me.uid.is_empty() && s.me.avatar.is_empty() {
+                    if !me.uid.is_empty() && s.my_uid.is_empty() {
+                        s.my_uid = me.uid.clone();
+                    }
+                    s.me = me;
+                }
+            }
             if let Some(aliases) = aliases_opt {
                 s.set_user_aliases(aliases);
             }
@@ -1077,16 +1128,7 @@ pub async fn load_threads_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
                 }
                 s.loading_threads = false;
                 if crate::app::store::is_network_error(&e) && !s.threads.is_empty() {
-                    let lang = s.lang();
-                    s.show_toast(
-                        i18n::t(
-                            lang,
-                            "Không có kết nối Internet — đang hiển thị dữ liệu ngoại tuyến",
-                            "No internet connection — showing offline data",
-                        ),
-                        false,
-                        cx,
-                    );
+                    s.set_network_offline(cx);
                 } else {
                     s.show_toast(e, true, cx);
                 }
@@ -2960,10 +3002,26 @@ pub fn send_text_payload(
             }
         }
 
-        // Kẹp `ts` lạc quan luôn >= `max_ts + 1` của danh sách hiện tại để lệch đồng hồ máy tính
-        // so với server Zalo KHÔNG BAO GIỜ đẩy tin vừa gửi lên trên tin cũ rồi nhảy thứ tự khi echo về.
+        // Kẹp `ts` lạc quan luôn >= `max_ts + 1` và tăng đơn điệu toàn cục để 2 tin gửi liên tiếp
+        // trong cùng 1ms (hoặc khi ngoại tuyến) KHÔNG BAO GIỜ trùng `client_id` / `pending_id`.
+        static LAST_PENDING_TS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
         let max_existing_ts = s.messages.iter().map(|m| m.ts).max().unwrap_or(0);
-        let base_ts = now_ms().max(max_existing_ts.saturating_add(1));
+        let candidate_ts = now_ms().max(max_existing_ts.saturating_add(1));
+        let base_ts = {
+            let mut cur = LAST_PENDING_TS.load(std::sync::atomic::Ordering::Relaxed);
+            loop {
+                let next = candidate_ts.max(cur.saturating_add(1));
+                match LAST_PENDING_TS.compare_exchange_weak(
+                    cur,
+                    next,
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::Relaxed,
+                ) {
+                    Ok(_) => break next,
+                    Err(actual) => cur = actual,
+                }
+            }
+        };
         let mentions = if is_group {
             let members = if s.group_info.id == tid {
                 s.group_info.members.as_slice()
@@ -3149,11 +3207,28 @@ async fn settle_text_send(
     pending: Arc<api::PendingText>,
     cx: &mut AsyncApp,
 ) {
+    let client_id = pending.client_id;
+    if api::is_pending_text_cancelled(client_id) {
+        return;
+    }
     let tid = pending.thread_id.clone();
-    let pending_id = format!("pending-{}", pending.client_id);
+    let pending_id = format!("pending-{client_id}");
     let sent_res = spawn_bg(async move { api::send_pending_text(&text, &pending).await })
         .await
         .unwrap_or_else(|e| Err(e.to_string()));
+
+    if api::is_pending_text_cancelled(client_id) {
+        // Người dùng đã xoá/huỷ tin tạm trong khi request đang chạy: không hồi sinh tin và không báo lỗi.
+        if let Ok((mid, _)) = sent_res {
+            let cid = client_id.to_string();
+            let eff_mid = if mid.is_empty() { cid.clone() } else { mid };
+            let tid_del = tid.clone();
+            spawn_bg(async move {
+                let _ = api::delete_for_me(&tid_del, &eff_mid, &cid, "").await;
+            });
+        }
+        return;
+    }
 
     store.update(cx, |s, cx| {
         if !s.logged_in || s.session_gen != sess_gen {
@@ -4448,6 +4523,53 @@ pub fn recall_selected_msgs(store: Entity<AppStore>, cx: &mut App) {
     .detach();
 }
 
+/// Kiểm tra tin nhắn có phải là tin tạm cục bộ chưa gửi thành công lên server (`pending-*` / `pending` / `failed`).
+fn is_local_unsent_msg(m: &api::Message) -> bool {
+    m.id.starts_with("pending-") || (m.mine && (m.pending || m.failed) && m.retry_text.is_some())
+}
+
+/// Huỷ gửi và xoá cục bộ đúng các tin nhắn tạm (`pending`/`failed`) theo cặp `(id, cli_id)`
+/// để không bao giờ bị gửi lại khi có mạng và không bao giờ xoá nhầm tin khác do lệch chỉ số.
+fn cancel_and_remove_local_unsent_msgs(
+    s: &mut AppStore,
+    tid: &str,
+    local_targets: &[(String, String, Option<i64>)],
+) -> usize {
+    if local_targets.is_empty() {
+        return 0;
+    }
+    for (_, cid, client_id_opt) in local_targets {
+        if let Some(cid_num) = (*client_id_opt).or_else(|| cid.trim().parse::<i64>().ok()) {
+            api::cancel_pending_text(cid_num);
+        }
+    }
+    let before = s.messages.len();
+    s.messages.retain(|m| {
+        !local_targets
+            .iter()
+            .any(|(id, cid, _)| m.id == *id && m.cli_id == *cid)
+    });
+    let removed = before.saturating_sub(s.messages.len());
+    if removed > 0 {
+        s.msg_menu = None;
+        s.bump_messages_rev();
+        if !s.has_newer {
+            api::update_thread_msg_cache(tid, &s.messages);
+            if let Some(last) = s.messages.last().cloned() {
+                let preview = if !last.text.trim().is_empty() {
+                    last.text.clone()
+                } else {
+                    format!("[{}]", last.kind)
+                };
+                sync_thread_preview_in_store(s, tid, &preview, last.ts);
+            }
+        } else {
+            api::invalidate_thread_msg_cache(tid);
+        }
+    }
+    removed
+}
+
 pub fn delete_selected_msgs(store: Entity<AppStore>, cx: &mut App) {
     let prepared = store.update(cx, |s, cx| {
         if !s.logged_in {
@@ -4455,28 +4577,54 @@ pub fn delete_selected_msgs(store: Entity<AppStore>, cx: &mut App) {
         }
         let tid = s.active.clone()?;
         let is_group = s.threads.iter().any(|t| t.id == tid && t.group);
-        let targets: Vec<(String, String, String)> = s
-            .selected_msgs
-            .iter()
-            .filter_map(|&i| s.messages.get(i))
-            .filter(|m| !m.id.is_empty() || !m.cli_id.is_empty())
-            .map(|m| {
+        let mut local_targets: Vec<(String, String, Option<i64>)> = Vec::new();
+        let mut server_targets: Vec<(String, String, String)> = Vec::new();
+        for &i in &s.selected_msgs {
+            let Some(m) = s.messages.get(i) else { continue };
+            if m.id.is_empty() && m.cli_id.is_empty() {
+                continue;
+            }
+            if is_local_unsent_msg(m) {
+                local_targets.push((
+                    m.id.clone(),
+                    m.cli_id.clone(),
+                    m.retry_text.as_ref().map(|p| p.client_id),
+                ));
+            } else {
                 let owner = if m.mine {
                     String::new()
                 } else {
                     resolve_msg_owner_uid_for_protocol(s, &tid, is_group, m)
                         .unwrap_or_else(|| "0".to_string())
                 };
-                (m.id.clone(), m.cli_id.clone(), owner)
-            })
-            .collect();
-        if targets.is_empty() {
+                server_targets.push((m.id.clone(), m.cli_id.clone(), owner));
+            }
+        }
+        if local_targets.is_empty() && server_targets.is_empty() {
             return None;
         }
+        let local_removed = cancel_and_remove_local_unsent_msgs(s, &tid, &local_targets);
         s.select_mode = false;
         s.selected_msgs.clear();
+        if server_targets.is_empty() {
+            if local_removed > 0 {
+                let msg = if local_removed > 1 {
+                    if s.lang().is_en() {
+                        format!("Deleted {local_removed} unsent messages")
+                    } else {
+                        format!("Đã xoá {local_removed} tin nhắn chưa gửi")
+                    }
+                } else {
+                    i18n::t(s.lang(), "Đã xoá tin nhắn chưa gửi", "Deleted unsent message")
+                        .to_string()
+                };
+                s.show_toast(msg, false, cx);
+            }
+            cx.notify();
+            return None;
+        }
         cx.notify();
-        Some((s.session_gen, tid, targets))
+        Some((s.session_gen, tid, server_targets))
     });
     let Some((sess_gen, tid, targets)) = prepared else {
         return;
@@ -4542,28 +4690,52 @@ pub fn delete_selected_msgs(store: Entity<AppStore>, cx: &mut App) {
 }
 
 pub fn recall_msg(store: Entity<AppStore>, idx: usize, cx: &mut App) {
-    let (sess_gen, tid, targets) = {
-        let s = store.read(cx);
+    let prepared = store.update(cx, |s, cx| {
         if !s.logged_in {
-            return;
+            return None;
         }
-        let Some(tid) = s.active.clone() else {
-            return;
-        };
+        let tid = s.active.clone()?;
         let is_group = s.threads.iter().any(|t| t.id == tid && t.group);
         let run = crate::ui::rows::media_run_for_idx(&s.messages, is_group, idx);
+        let mut local_targets: Vec<(String, String, Option<i64>)> = Vec::new();
         let mut targets: Vec<(String, String)> = Vec::new();
         for i in run {
             if let Some(m) = s.messages.get(i) {
                 if m.mine {
-                    targets.push((m.id.clone(), m.cli_id.clone()));
+                    if is_local_unsent_msg(m) {
+                        local_targets.push((
+                            m.id.clone(),
+                            m.cli_id.clone(),
+                            m.retry_text.as_ref().map(|p| p.client_id),
+                        ));
+                    } else {
+                        targets.push((m.id.clone(), m.cli_id.clone()));
+                    }
                 }
             }
         }
-        if targets.is_empty() {
-            return;
+        if !local_targets.is_empty() {
+            let removed = cancel_and_remove_local_unsent_msgs(s, &tid, &local_targets);
+            if targets.is_empty() {
+                if removed > 0 {
+                    s.show_toast(
+                        i18n::t(s.lang(), "Đã huỷ và xoá tin nhắn chưa gửi", "Cancelled unsent message"),
+                        false,
+                        cx,
+                    );
+                }
+                cx.notify();
+                return None;
+            }
+            cx.notify();
         }
-        (s.session_gen, tid, targets)
+        if targets.is_empty() {
+            return None;
+        }
+        Some((s.session_gen, tid, targets))
+    });
+    let Some((sess_gen, tid, targets)) = prepared else {
+        return;
     };
     cx.spawn(async move |cx: &mut AsyncApp| {
         let tid_bg = tid.clone();
@@ -4611,31 +4783,55 @@ pub fn recall_msg(store: Entity<AppStore>, idx: usize, cx: &mut App) {
 }
 
 pub fn delete_msg(store: Entity<AppStore>, idx: usize, cx: &mut App) {
-    let (sess_gen, tid, targets) = {
-        let s = store.read(cx);
+    let prepared = store.update(cx, |s, cx| {
         if !s.logged_in {
-            return;
+            return None;
         }
-        let Some(tid) = s.active.clone() else {
-            return;
-        };
+        let tid = s.active.clone()?;
         let is_group = s.threads.iter().any(|t| t.id == tid && t.group);
         let run = crate::ui::rows::media_run_for_idx(&s.messages, is_group, idx);
+        let mut local_targets: Vec<(String, String, Option<i64>)> = Vec::new();
         let mut targets: Vec<(String, String, String)> = Vec::new();
         for i in run {
             let Some(m) = s.messages.get(i) else { continue };
-            let owner_uid = if m.mine {
-                String::new()
+            if is_local_unsent_msg(m) {
+                local_targets.push((
+                    m.id.clone(),
+                    m.cli_id.clone(),
+                    m.retry_text.as_ref().map(|p| p.client_id),
+                ));
             } else {
-                resolve_msg_owner_uid_for_protocol(s, &tid, is_group, m)
-                    .unwrap_or_else(|| "0".to_string())
-            };
-            targets.push((m.id.clone(), m.cli_id.clone(), owner_uid));
+                let owner_uid = if m.mine {
+                    String::new()
+                } else {
+                    resolve_msg_owner_uid_for_protocol(s, &tid, is_group, m)
+                        .unwrap_or_else(|| "0".to_string())
+                };
+                targets.push((m.id.clone(), m.cli_id.clone(), owner_uid));
+            }
+        }
+        if !local_targets.is_empty() {
+            let removed = cancel_and_remove_local_unsent_msgs(s, &tid, &local_targets);
+            if targets.is_empty() {
+                if removed > 0 {
+                    s.show_toast(
+                        i18n::t(s.lang(), "Đã xoá tin nhắn chưa gửi", "Deleted unsent message"),
+                        false,
+                        cx,
+                    );
+                }
+                cx.notify();
+                return None;
+            }
+            cx.notify();
         }
         if targets.is_empty() {
-            return;
+            return None;
         }
-        (s.session_gen, tid, targets)
+        Some((s.session_gen, tid, targets))
+    });
+    let Some((sess_gen, tid, targets)) = prepared else {
+        return;
     };
     cx.spawn(async move |cx: &mut AsyncApp| {
         let tid_bg = tid.clone();

@@ -5287,7 +5287,32 @@ fn merge_call_content(old: &str, new: &str) -> String {
                 let _ = stmt.execute(rusqlite::params![trimmed, stripped]);
             }
         }
+        let clean_pins: Vec<String> = pinned_ids
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if let Ok(json_str) = serde_json::to_string(&clean_pins) {
+            let _ = tx.execute(
+                "INSERT INTO settings (key, value) VALUES ('server_pin_ids', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                rusqlite::params![json_str],
+            );
+        }
         let _ = tx.commit();
+    }
+
+    /// Thứ tự các hội thoại đã ghim lưu gần nhất từ server (`settings["server_pin_ids"]`).
+    pub fn server_pin_order_ids(&self) -> Vec<String> {
+        let Some(raw) = self.setting("server_pin_ids") else {
+            return Vec::new();
+        };
+        serde_json::from_str::<Vec<String>>(&raw)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
     }
 
     /// Xác nhận hội thoại cá nhân thật từ `/api/social/friend/getfriends` (`type == 0`, không phải OA):
@@ -6031,6 +6056,57 @@ fn merge_call_content(old: &str, new: &str) -> String {
         let _ = tx.commit();
     }
 
+    /// Đồng bộ cờ `hidden` trong DB với danh sách hội thoại ẩn chính thức từ server (`hiddenconvers`),
+    /// giúp trạng thái tin nhắn ẩn & màu kính lúp tìm kiếm chính xác ngay từ khung hình đầu khi mở app.
+    pub fn sync_hidden_flags(&self, hidden_ids: &[String]) {
+        let mut clean: Vec<String> = Vec::new();
+        for raw in hidden_ids {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed == "0" {
+                continue;
+            }
+            if !clean.iter().any(|x| x == trimmed) {
+                clean.push(trimmed.to_string());
+            }
+        }
+        let Ok(mut conn) = self.lock() else { return };
+        let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        else {
+            return;
+        };
+        let _ = tx.execute("UPDATE conversations SET hidden = 0 WHERE hidden != 0", []);
+        if !clean.is_empty() {
+            if let Ok(mut stmt) =
+                tx.prepare_cached("UPDATE conversations SET hidden = 1 WHERE id = ?1")
+            {
+                for id in &clean {
+                    let _ = stmt.execute(rusqlite::params![id]);
+                }
+            }
+        }
+        if let Ok(json_str) = serde_json::to_string(&clean) {
+            let _ = tx.execute(
+                "INSERT INTO settings (key, value) VALUES ('server_hidden_ids', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                rusqlite::params![json_str],
+            );
+        }
+        let _ = tx.commit();
+    }
+
+    /// Tập các thread ID đang ẩn lưu tại `settings["server_hidden_ids"]`.
+    pub fn server_hidden_ids(&self) -> std::collections::HashSet<String> {
+        let Some(raw) = self.setting("server_hidden_ids") else {
+            return std::collections::HashSet::new();
+        };
+        serde_json::from_str::<Vec<String>>(&raw)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s != "0")
+            .collect()
+    }
+
     /// Tập các thread ID đang bị tắt thông báo theo `settings["server_muted_ids"]`.
     pub fn server_muted_ids(&self) -> std::collections::HashSet<String> {
         let Some(raw) = self.setting("server_muted_ids") else {
@@ -6042,6 +6118,56 @@ fn merge_call_content(old: &str, new: &str) -> String {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty() && s != "0")
             .collect()
+    }
+
+    /// Lưu bền danh sách hội thoại thuộc mục "Khác" (`archivedchat/list`) xuống SQLite
+    /// để lần mở app kế tiếp phân tách đúng **Ưu tiên / Khác** ngay lập tức mà không bị chớp nháy.
+    pub fn sync_archived_ids(&self, archived_ids: &[String]) {
+        let mut clean: Vec<String> = Vec::new();
+        for raw in archived_ids {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed == "0" {
+                continue;
+            }
+            if !clean.iter().any(|x| x == trimmed) {
+                clean.push(trimmed.to_string());
+            }
+        }
+        if let Ok(json_str) = serde_json::to_string(&clean) {
+            self.set_setting("server_archived_ids", &json_str);
+        }
+    }
+
+    /// Tập các thread ID đang nằm trong mục "Khác" lưu tại `settings["server_archived_ids"]`.
+    pub fn server_archived_ids(&self) -> std::collections::HashSet<String> {
+        let Some(raw) = self.setting("server_archived_ids") else {
+            return std::collections::HashSet::new();
+        };
+        serde_json::from_str::<Vec<String>>(&raw)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s != "0")
+            .collect()
+    }
+
+    /// Cập nhật tức thì trạng thái mục "Khác" của 1 hội thoại trong `settings["server_archived_ids"]`.
+    pub fn set_thread_archived_local(&self, thread_id: &str, archived: bool) {
+        let tid = thread_id.trim();
+        if tid.is_empty() || tid == "0" {
+            return;
+        }
+        let mut set = self.server_archived_ids();
+        if archived {
+            set.insert(tid.to_string());
+        } else {
+            set.remove(tid);
+        }
+        let mut list: Vec<String> = set.into_iter().collect();
+        list.sort();
+        if let Ok(json_str) = serde_json::to_string(&list) {
+            self.set_setting("server_archived_ids", &json_str);
+        }
     }
 
     /// Tên hiển thị đã lưu trong `conversations.name` cho `thread_id`,

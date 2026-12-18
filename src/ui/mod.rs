@@ -1249,6 +1249,100 @@ fn append_csd_resize_handles(mut root: gpui::Stateful<gpui::Div>) -> gpui::State
     root
 }
 
+/// Thanh thông báo trạng thái kết nối Internet ghim cố định trên đầu ứng dụng:
+/// - Mất kết nối: ghim vĩnh viễn cho tới khi có mạng trở lại.
+/// - Có mạng lại: hiển thị 5 giây rồi tự động tắt.
+fn render_network_banner(
+    state: crate::app::store::NetworkBannerState,
+    lang: crate::i18n::Lang,
+    pal: theme::Palette,
+) -> Option<gpui::AnyElement> {
+    use crate::app::store::NetworkBannerState;
+    use crate::i18n::t;
+    use crate::ui::icons::{IconKind, icon};
+    use gpui::FontWeight;
+
+    match state {
+        NetworkBannerState::Online => None,
+        NetworkBannerState::Offline => {
+            let fg = if pal.is_dark {
+                theme::hex(0xfca5a5)
+            } else {
+                theme::hex(0xb91c1c)
+            };
+            let bg = theme::hexa(0xdc2626, if pal.is_dark { 0.22 } else { 0.11 });
+            let bd = theme::hexa(0xef4444, if pal.is_dark { 0.36 } else { 0.28 });
+            Some(
+                div()
+                    .id("network-status-banner-offline")
+                    .w_full()
+                    .h(px(34.0))
+                    .flex_shrink_0()
+                    .px(px(14.0))
+                    .bg(bg)
+                    .border_b_1()
+                    .border_color(bd)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.0))
+                    .child(div().size(px(7.0)).rounded_full().bg(pal.danger))
+                    .child(icon(IconKind::Info, 14.0, fg))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(fg)
+                            .child(t(
+                                lang,
+                                "Không có kết nối Internet — đang hiển thị dữ liệu ngoại tuyến",
+                                "No internet connection — showing offline data",
+                            )),
+                    )
+                    .into_any_element(),
+            )
+        }
+        NetworkBannerState::Reconnected => {
+            let fg = if pal.is_dark {
+                theme::hex(0x86efac)
+            } else {
+                theme::hex(0x15803d)
+            };
+            let bg = theme::hexa(0x16a34a, if pal.is_dark { 0.22 } else { 0.11 });
+            let bd = theme::hexa(0x22c55e, if pal.is_dark { 0.36 } else { 0.28 });
+            Some(
+                div()
+                    .id("network-status-banner-online")
+                    .w_full()
+                    .h(px(34.0))
+                    .flex_shrink_0()
+                    .px(px(14.0))
+                    .bg(bg)
+                    .border_b_1()
+                    .border_color(bd)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.0))
+                    .child(div().size(px(7.0)).rounded_full().bg(pal.green))
+                    .child(icon(IconKind::Check, 14.0, fg))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(fg)
+                            .child(t(
+                                lang,
+                                "Đã kết nối lại Internet",
+                                "Internet connection restored",
+                            )),
+                    )
+                    .into_any_element(),
+            )
+        }
+    }
+}
+
 impl Render for RootShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         zoom::sync_rem_size(window, cx);
@@ -1395,6 +1489,13 @@ impl Render for RootShell {
         let emoji_fallbacks = theme::emoji_font_fallbacks();
         let needs_csd = matches!(window.window_decorations(), gpui::Decorations::Client { .. });
 
+        let (net_banner_state, ui_lang) = {
+            let s = self.store.read(cx);
+            (s.network_banner, s.lang())
+        };
+        let net_banner = render_network_banner(net_banner_state, ui_lang, pal);
+        let has_net_banner = net_banner.is_some();
+
         if !logged_in {
             let mut login_root = div()
                 .id("zaneikoot-login")
@@ -1408,6 +1509,7 @@ impl Render for RootShell {
                 .bg(pal.bg)
                 .text_color(pal.text)
                 .when(needs_csd, |d| d.child(render_csd_titlebar(&title, pal, window)))
+                .when_some(net_banner, |d, b| d.child(b))
                 .child(
                     div()
                         .flex_1()
@@ -1454,7 +1556,11 @@ impl Render for RootShell {
         let call_bar = call::render_call_bar(&self.store, window, cx);
 
         let has_call_bar = call_bar.is_some();
-        let stage_h_f32 = (vh as f32 - if needs_csd { 34.0 } else { 0.0 } - if has_call_bar { 44.0 } else { 0.0 }).max(320.0);
+        let stage_h_f32 = (vh as f32
+            - if needs_csd { 34.0 } else { 0.0 }
+            - if has_net_banner { 34.0 } else { 0.0 }
+            - if has_call_bar { 44.0 } else { 0.0 })
+        .max(320.0);
         self.last_stage_h = stage_h_f32;
         let effective_collapsed = is_compact || desktop_sidebar_collapsed;
         if !effective_collapsed && self.floating_slide_progress > 0.002 {
@@ -1513,6 +1619,10 @@ impl Render for RootShell {
 
         if needs_csd {
             root = root.child(render_csd_titlebar(&title, pal, window));
+        }
+
+        if let Some(banner) = net_banner {
+            root = root.child(banner);
         }
 
         if let Some(bar) = call_bar {
