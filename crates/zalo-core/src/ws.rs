@@ -13,7 +13,7 @@ use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{client_async_tls, connect_async, MaybeTlsStream, WebSocketStream};
 
 use crate::crypto::decode_event_plain;
 use crate::error::{Result, ZaloApiError};
@@ -200,10 +200,39 @@ impl WsConnection {
                 .parse()
                 .map_err(|e| ZaloApiError::Message(format!("ws ua: {e}")))?,
         );
-        let (stream, _) = tokio::time::timeout(Duration::from_secs(15), connect_async(req))
+        let stream = if crate::proxy::resolve_proxy_for_url(url).is_some() {
+            let parsed = url::Url::parse(url)
+                .map_err(|e| ZaloApiError::Message(format!("ws url parse: {e}")))?;
+            let host = parsed
+                .host_str()
+                .ok_or_else(|| ZaloApiError::Message("ws url missing host".into()))?
+                .trim_matches(['[', ']'])
+                .to_string();
+            let port = parsed
+                .port_or_known_default()
+                .unwrap_or(if parsed.scheme().eq_ignore_ascii_case("wss") {
+                    443
+                } else {
+                    80
+                });
+            let url_owned = url.to_string();
+            tokio::time::timeout(Duration::from_secs(15), async move {
+                let tcp = crate::proxy::connect_tcp_via_proxy(&host, port, &url_owned).await?;
+                let (ws_stream, _) = client_async_tls(req, tcp)
+                    .await
+                    .map_err(|e| ZaloApiError::Message(format!("ws proxy tls: {e}")))?;
+                Ok::<WsStream, ZaloApiError>(ws_stream)
+            })
             .await
-            .map_err(|_| ZaloApiError::Message("ws connect timeout (15s)".into()))?
-            .map_err(|e| ZaloApiError::Message(format!("ws connect: {e}")))?;
+            .map_err(|_| ZaloApiError::Message("ws connect timeout (15s)".into()))??
+        } else {
+            let (ws_stream, _) =
+                tokio::time::timeout(Duration::from_secs(15), connect_async(req))
+                    .await
+                    .map_err(|_| ZaloApiError::Message("ws connect timeout (15s)".into()))?
+                    .map_err(|e| ZaloApiError::Message(format!("ws connect: {e}")))?;
+            ws_stream
+        };
         Ok(Self { stream, codec: WsCodec::new() })
     }
 

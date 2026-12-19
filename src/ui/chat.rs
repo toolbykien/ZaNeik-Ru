@@ -53,6 +53,7 @@ enum ChatListEntry {
     LoadOlder,
     GroupGreeting,
     Empty,
+    CollapsedUpdates { group_key: usize, count: usize },
     Row(Row),
     Upload { done: i64, tot: i64 },
     BottomPad,
@@ -66,6 +67,11 @@ pub struct ChatPaneView {
     search_list_open: bool,
     last_chat_search_query: String,
     pinned_expanded: bool,
+    reminder_banner_expanded: bool,
+    /// Các cụm dòng cập nhật hệ thống đã được người dùng bấm "Xem cập nhật trước" để mở rộng.
+    /// Tự động đặt lại khi chuyển hội thoại hoặc mở lại phần mềm.
+    expanded_update_groups: std::collections::HashSet<usize>,
+    expanded_updates_rev: u64,
     last_search_open: bool,
     last_active_tid: Option<String>,
     /// Theo dõi danh sách mục ảo hoá frame trước để `splice` mượt khi chèn tin cũ lên đầu.
@@ -86,6 +92,7 @@ pub struct ChatPaneView {
         bool,
         usize,
         Option<(i64, i64)>,
+        u64,
     ),
     cached_entries: Rc<Vec<ChatListEntry>>,
     /// Đánh dấu người dùng đang cuộn lên trên (dùng hiển thị FAB "Xuống cuối").
@@ -270,6 +277,9 @@ impl ChatPaneView {
             search_list_open: false,
             last_chat_search_query: String::new(),
             pinned_expanded: false,
+            reminder_banner_expanded: false,
+            expanded_update_groups: std::collections::HashSet::new(),
+            expanded_updates_rev: 0,
             last_search_open: false,
             last_active_tid: None,
             prev_entry_count: 0,
@@ -288,6 +298,7 @@ impl ChatPaneView {
                 false,
                 0,
                 None,
+                0,
             ),
             cached_entries: Rc::new(Vec::new()),
             is_scrolled_up: false,
@@ -305,6 +316,9 @@ impl ChatPaneView {
         if thread_switched {
             self.last_active_tid = active;
             self.pinned_expanded = false;
+            self.reminder_banner_expanded = false;
+            self.expanded_update_groups.clear();
+            self.expanded_updates_rev = self.expanded_updates_rev.wrapping_add(1);
             self.search_list_open = false;
             self.last_chat_search_query.clear();
             self.is_scrolled_up = false;
@@ -459,6 +473,30 @@ impl ChatPaneView {
             (None, None)
         };
 
+        // 4b. Thanh nhắc hẹn sắp tới ghim trên đầu cuộc trò chuyện (chỉ ghim trong vòng 1 tuần tới)
+        let upcoming_reminders: Vec<api::Reminder> = {
+            const ONE_WEEK_MS: i64 = 7 * 86_400_000;
+            let now = now_ms();
+            let horizon = now.saturating_add(ONE_WEEK_MS);
+            let mut list: Vec<api::Reminder> = self
+                .store
+                .read(cx)
+                .reminders
+                .iter()
+                .filter(|r| r.ts > now && r.ts <= horizon && !r.title.trim().is_empty())
+                .cloned()
+                .collect();
+            list.sort_by_key(|r| r.ts);
+            list
+        };
+        let (reminder_bar, reminder_dropdown) = if !upcoming_reminders.is_empty() {
+            let (bar, drop) = self.render_upcoming_reminder_bar(&upcoming_reminders, lang, pal, cx);
+            (Some(bar), drop)
+        } else {
+            self.reminder_banner_expanded = false;
+            (None, None)
+        };
+
         // 5. Danh sách tin nhắn ảo hoá GPUI (`gpui::list` + `ListAlignment::Bottom` + `FollowMode::Tail`)
         // Dùng cache theo khoá `(tid, len, first_id, last_id, ...)` để cuộn 120Hz+ không chạy lại `build_rows`.
         let (last_msg_id, messages_rev, scroll_seq) = {
@@ -512,12 +550,22 @@ impl ChatPaneView {
             has_created_card_now,
             hydrated_sys_count,
             upload_pair,
+            self.expanded_updates_rev,
         );
         let entries_rebuilt = self.cached_entries_key != cache_key;
         if entries_rebuilt {
-            let rows = {
+            let (rows, rem_card_indices) = {
                 let s = self.store.read(cx);
-                build_rows(&s.messages, is_group)
+                let built = build_rows(&s.messages, is_group);
+                let rem_set: std::collections::HashSet<usize> = s
+                    .messages
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, m)| {
+                        crate::ui::bubbles::reminder_dedup_keys(m).map(|_| i)
+                    })
+                    .collect();
+                (built, rem_set)
             };
             let mut entries: Vec<ChatListEntry> = Vec::with_capacity(rows.len() + 5);
             entries.push(ChatListEntry::TopPad);
@@ -531,8 +579,52 @@ impl ChatPaneView {
                     entries.push(ChatListEntry::Empty);
                 }
             } else {
-                for r in rows {
-                    entries.push(ChatListEntry::Row(r));
+                let mut ri = 0usize;
+                while ri < rows.len() {
+                    if let Row::Msg {
+                        idx: first_sys_idx,
+                        system: true,
+                        ..
+                    } = rows[ri]
+                    {
+                        let run_start = ri;
+                        while ri < rows.len()
+                            && matches!(rows[ri], Row::Msg { system: true, .. })
+                        {
+                            ri += 1;
+                        }
+                        let run_len = ri - run_start;
+                        let followed_by_rem_card = rows.get(ri).is_some_and(|r| {
+                            matches!(
+                                r,
+                                Row::Msg {
+                                    idx,
+                                    system: false,
+                                    ..
+                                } if rem_card_indices.contains(idx)
+                            )
+                        });
+                        let is_expanded = self.expanded_update_groups.contains(&first_sys_idx);
+                        if !is_expanded && followed_by_rem_card && run_len >= 1 {
+                            entries.push(ChatListEntry::CollapsedUpdates {
+                                group_key: first_sys_idx,
+                                count: run_len,
+                            });
+                        } else if !is_expanded && run_len >= 2 {
+                            entries.push(ChatListEntry::CollapsedUpdates {
+                                group_key: first_sys_idx,
+                                count: run_len - 1,
+                            });
+                            entries.push(ChatListEntry::Row(rows[ri - 1].clone()));
+                        } else {
+                            for r in &rows[run_start..ri] {
+                                entries.push(ChatListEntry::Row(r.clone()));
+                            }
+                        }
+                    } else {
+                        entries.push(ChatListEntry::Row(rows[ri].clone()));
+                        ri += 1;
+                    }
                 }
             }
             if let Some((done, tot)) = upload_pair {
@@ -654,6 +746,7 @@ impl ChatPaneView {
 
         let entries_rc = self.cached_entries.clone();
         let store_item = self.store.clone();
+        let view_expand = cx.entity().clone();
         let msg_list = list(self.list_state.clone(), move |ix, window, cx| {
             let Some(entry) = entries_rc.get(ix) else {
                 return div().into_any_element();
@@ -661,6 +754,55 @@ impl ChatPaneView {
             match entry {
                 ChatListEntry::TopPad => div().w_full().h(px(12.0)).into_any_element(),
                 ChatListEntry::BottomPad => div().w_full().h(px(14.0)).into_any_element(),
+                ChatListEntry::CollapsedUpdates { group_key, count } => {
+                    let gk = *group_key;
+                    let view_btn = view_expand.clone();
+                    let label = if *count > 1 {
+                        if lang.is_en() {
+                            format!("Show {count} previous updates")
+                        } else {
+                            format!("Xem cập nhật trước ({count})")
+                        }
+                    } else {
+                        t(lang, "Xem cập nhật trước", "Show previous updates").to_string()
+                    };
+                    div()
+                        .w_full()
+                        .py(px(5.0))
+                        .px(px(16.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .id(ElementId::Name(SharedString::from(format!(
+                                    "chat-expand-upd-{gk}"
+                                ))))
+                                .px(px(12.0))
+                                .py(px(4.5))
+                                .rounded_full()
+                                .bg(pal.surface2)
+                                .border_1()
+                                .border_color(pal.border)
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.accent_fg)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(pal.surface3))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    view_btn.update(cx, |this, cx| {
+                                        this.expanded_update_groups.insert(gk);
+                                        this.expanded_updates_rev =
+                                            this.expanded_updates_rev.wrapping_add(1);
+                                        cx.notify();
+                                    });
+                                })
+                                .child(label),
+                        )
+                        .into_any_element()
+                }
                 ChatListEntry::LoadOlder => {
                     let st_older = store_item.clone();
                     let older_label = if load_older_busy {
@@ -827,8 +969,11 @@ impl ChatPaneView {
             .child(msg_list)
             .child(chat_scrollbar);
 
-        // Dropdown tin ghim mở rộng nổi phủ trên khung chat (không đẩy danh sách tin nhắn xuống).
+        // Dropdown tin ghim & nhắc hẹn mở rộng nổi phủ trên khung chat (không đẩy danh sách tin nhắn xuống).
         if let Some(drop_el) = pinned_dropdown {
+            stream_stage = stream_stage.child(drop_el);
+        }
+        if let Some(drop_el) = reminder_dropdown {
             stream_stage = stream_stage.child(drop_el);
         }
 
@@ -1042,6 +1187,7 @@ impl ChatPaneView {
             })
             .child(header)
             .when_some(search_bar, |el, bar| el.child(bar))
+            .when_some(reminder_bar, |el, bar| el.child(bar))
             .when_some(pinned_bar, |el, bar| el.child(bar))
             .child(stream_stage)
             .child(bottom_bar);
@@ -1653,6 +1799,310 @@ impl ChatPaneView {
     // -----------------------------------------------------------------------
     // Thanh tin nhắn đã ghim (`PinnedBar`)
     // -----------------------------------------------------------------------
+
+    fn render_upcoming_reminder_bar(
+        &mut self,
+        items: &[api::Reminder],
+        lang: Lang,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> (AnyElement, Option<AnyElement>) {
+        fn rem_month_day(ts_ms: i64, lang: Lang) -> (String, String, String) {
+            let secs = ts_ms / 1000 + 7 * 3600;
+            let days = secs.div_euclid(86_400);
+            let day_secs = secs.rem_euclid(86_400);
+            let hh = day_secs / 3600;
+            let mm = (day_secs % 3600) / 60;
+            let z = days + 719_468;
+            let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+            let doe = (z - era * 146_097) as u64;
+            let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+            let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+            let mp = (5 * doy + 2) / 153;
+            let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+            let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+            let m_lbl = if lang.is_en() {
+                match m {
+                    1 => "JAN",
+                    2 => "FEB",
+                    3 => "MAR",
+                    4 => "APR",
+                    5 => "MAY",
+                    6 => "JUN",
+                    7 => "JUL",
+                    8 => "AUG",
+                    9 => "SEP",
+                    10 => "OCT",
+                    11 => "NOV",
+                    _ => "DEC",
+                }
+                .to_string()
+            } else {
+                format!("THG {m}")
+            };
+            let now_days = (now_ms() / 1000 + 7 * 3600).div_euclid(86_400);
+            let sub = if days == now_days {
+                if lang.is_en() {
+                    format!("Today (at {hh:02}:{mm:02})")
+                } else {
+                    format!("Hôm nay (lúc {hh:02}:{mm:02})")
+                }
+            } else if days == now_days + 1 {
+                if lang.is_en() {
+                    format!("Tomorrow (at {hh:02}:{mm:02})")
+                } else {
+                    format!("Ngày mai (lúc {hh:02}:{mm:02})")
+                }
+            } else if lang.is_en() {
+                format!("{d:02}/{m:02} at {hh:02}:{mm:02}")
+            } else {
+                format!("{d:02}/{m:02} lúc {hh:02}:{mm:02}")
+            };
+            (m_lbl, format!("{d:02}"), sub)
+        }
+
+        let first = items[0].clone();
+        let count = items.len();
+        let (m_lbl, d_lbl, sub_lbl) = rem_month_day(first.ts, lang);
+        let st_open = self.store.clone();
+        let rem_first = first.clone();
+        let open_detail = move |st: &Entity<AppStore>, r: &api::Reminder, cx: &mut App| {
+            let r = r.clone();
+            st.update(cx, |s, cx| {
+                let l = s.lang();
+                s.reminder_detail = Some(crate::app::ReminderDetailState {
+                    id: r.id.clone(),
+                    title: r.title.clone(),
+                    creator: t(l, "Nhắc hẹn", "Reminder").to_string(),
+                    created_ts: r.ts,
+                    due_text: fmt_time(r.ts),
+                    due_ts: r.ts,
+                    repeat_label: t(l, "Không lặp lại", "Does not repeat").to_string(),
+                });
+                cx.notify();
+            });
+        };
+
+        let main_btn = div()
+            .id("chat-rem-banner-main")
+            .flex_1()
+            .min_w(px(0.0))
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .px(px(2.0))
+            .py(px(1.0))
+            .rounded(px(7.0))
+            .cursor_pointer()
+            .hover(move |s| s.bg(pal.hover_subtle))
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                open_detail(&st_open, &rem_first, cx);
+            })
+            .child(
+                div()
+                    .w(px(40.0))
+                    .py(px(2.5))
+                    .rounded(px(8.0))
+                    .bg(pal.surface2)
+                    .border_1()
+                    .border_color(pal.border)
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .text_size(px(8.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(pal.danger)
+                            .child(m_lbl),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(14.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(pal.text)
+                            .child(d_lbl),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.0))
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.text)
+                            .truncate()
+                            .child(first.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(pal.muted)
+                            .truncate()
+                            .child(sub_lbl),
+                    ),
+            );
+
+        let expanded = self.reminder_banner_expanded;
+        let st_chev = self.store.clone();
+        let rem_chev = first.clone();
+        let right_btn = div()
+            .id("chat-rem-banner-toggle")
+            .h(px(26.0))
+            .px(px(8.0))
+            .rounded_full()
+            .bg(pal.surface2)
+            .border_1()
+            .border_color(pal.border)
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(4.0))
+            .flex_shrink_0()
+            .cursor_pointer()
+            .hover(move |s| s.bg(pal.surface3))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                if count > 1 {
+                    this.reminder_banner_expanded = !this.reminder_banner_expanded;
+                    cx.notify();
+                } else {
+                    open_detail(&st_chev, &rem_chev, cx);
+                }
+            }))
+            .when(count > 1, |el| {
+                el.child(
+                    div()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.accent_fg)
+                        .child(format!("+{count}")),
+                )
+            })
+            .child(icon(
+                if expanded {
+                    IconKind::ChevronUp
+                } else {
+                    IconKind::ChevronDown
+                },
+                14.0,
+                pal.muted,
+            ));
+
+        let bar = div()
+            .w_full()
+            .px(px(12.0))
+            .py(px(6.0))
+            .bg(pal.surface)
+            .border_b_1()
+            .border_color(pal.border)
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .child(main_btn)
+            .child(right_btn)
+            .into_any_element();
+
+        let dropdown = if expanded && count > 1 {
+            let mut list_box = div()
+                .id("chat-rem-banner-dropdown")
+                .absolute()
+                .top(px(4.0))
+                .left(px(12.0))
+                .right(px(12.0))
+                .occlude()
+                .rounded(px(12.0))
+                .bg(pal.glass)
+                .border_1()
+                .border_color(pal.border_strong)
+                .shadow_lg()
+                .p(px(8.0))
+                .flex()
+                .flex_col()
+                .gap(px(4.0));
+            for (i, r) in items.iter().enumerate() {
+                let (rm, rd, rsub) = rem_month_day(r.ts, lang);
+                let st_i = self.store.clone();
+                let r_i = r.clone();
+                list_box = list_box.child(
+                    div()
+                        .id(SharedString::from(format!("chat-rem-drop-{i}")))
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .rounded(px(8.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(pal.surface2))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.reminder_banner_expanded = false;
+                            open_detail(&st_i, &r_i, cx);
+                        }))
+                        .child(
+                            div()
+                                .w(px(36.0))
+                                .py(px(2.0))
+                                .rounded(px(7.0))
+                                .bg(pal.surface2)
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_size(px(8.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(pal.danger)
+                                        .child(rm),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(pal.text)
+                                        .child(rd),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.text)
+                                        .truncate()
+                                        .child(r.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(pal.muted)
+                                        .truncate()
+                                        .child(rsub),
+                                ),
+                        ),
+                );
+            }
+            Some(gpui::deferred(list_box).with_priority(35).into_any_element())
+        } else {
+            None
+        };
+
+        (bar, dropdown)
+    }
 
     fn render_pinned_bar(
         &mut self,

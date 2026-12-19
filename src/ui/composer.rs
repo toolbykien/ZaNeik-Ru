@@ -617,7 +617,7 @@ fn compute_mention_candidates(
         || "mọi người".contains(&ql)
         || (!q_ascii.is_empty() && "moi nguoi".contains(&q_ascii));
 
-    // Khớp theo tên gốc hoặc alias; văn bản chèn luôn là tên gốc.
+    // Khớp theo tên gốc hoặc alias; văn bản chèn là alias (giống Zalo gốc), không có alias thì tên gốc.
     let alias_of = |m: &api::GroupMember| crate::app::store::alias_lookup(aliases, &m.uid, &m.global);
     let matches = |s: &str| {
         s.to_lowercase().contains(&ql) || (!q_ascii.is_empty() && fold_vi_ascii(s).contains(&q_ascii))
@@ -650,6 +650,16 @@ fn compute_mention_candidates(
         });
     }
     list.truncate(7);
+    let list: Vec<api::GroupMember> = list
+        .into_iter()
+        .map(|m| match alias_of(&m) {
+            Some(a) => api::GroupMember {
+                name: a.to_string(),
+                ..m
+            },
+            None => m,
+        })
+        .collect();
     if !include_all && list.is_empty() {
         None
     } else {
@@ -666,7 +676,7 @@ fn sync_editor_decorations(
         let s = store.read(cx);
         let is_group = s.active_thread().map(|t| t.group).unwrap_or(false);
         let members = if is_group && s.active.as_deref() == Some(s.group_info.id.as_str()) {
-            s.group_info.members.clone()
+            crate::app::store::members_with_alias_names(&s.group_info.members, &s.user_aliases)
         } else {
             Vec::new()
         };
@@ -1779,12 +1789,8 @@ impl ComposerView {
             let item_pos = idx + usize::from(include_all);
             let is_sel = selected_idx == item_pos;
             let mname = m.name.clone();
-            // Alias chỉ cho nhãn; `next_draft` giữ tên gốc.
-            let label = self
-                .store
-                .read(cx)
-                .alias_of(&m.uid, &m.global)
-                .map_or_else(|| m.name.clone(), str::to_string);
+            // `compute_mention_candidates` đã đổi `name` sang alias nếu có.
+            let label = m.name.clone();
             let next_draft = format!("{base}@{mname} ");
             let mut row = div()
                 .id(SharedString::from(format!("mn-{idx}-{}", m.uid)))

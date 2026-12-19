@@ -810,6 +810,7 @@ pub fn threads_local_instant() -> Vec<Thread> {
     let muted_set = core().db.server_muted_ids();
     let archived_set = core().db.server_archived_ids();
     let hidden_set = core().db.server_hidden_ids();
+    let friend_set = core().db.server_friend_ids();
     let pin_order_ids = core().db.server_pin_order_ids();
     let local_pin_ids: std::collections::HashSet<String> =
         core().thread_pin_ids().into_iter().collect();
@@ -913,6 +914,12 @@ pub fn threads_local_instant() -> Vec<Thread> {
                     label_ids.push(lb.id);
                 }
             }
+            let is_friend = !is_group
+                && !is_oa
+                && !is_cloud
+                && friend_set
+                    .as_ref()
+                    .map_or(true, |set| set.contains(&r.id));
             Thread {
                 id: r.id,
                 name,
@@ -922,7 +929,7 @@ pub fn threads_local_instant() -> Vec<Thread> {
                 group: is_group,
                 oa: is_oa,
                 cloud: is_cloud,
-                is_friend: !is_group && !is_oa && !is_cloud,
+                is_friend,
                 member_avatars: r.member_avatars,
                 derived: false,
                 unread: r.unread.max(0),
@@ -1209,6 +1216,13 @@ async fn threads_inner() -> Result<Vec<Thread>, String> {
             });
         }
     }
+
+    let friend_ids: Vec<String> = out
+        .iter()
+        .filter(|t| t.is_friend)
+        .map(|t| t.id.clone())
+        .collect();
+    core().db.save_server_friend_ids(&friend_ids);
 
     sort_threads(&mut out);
     Ok(out)
@@ -1622,6 +1636,50 @@ pub fn message_from_row(v: &Value) -> Message {
             _ => None,
         }
     };
+    // Thẻ ZInstant chỉ chứa đoạn chữ thuần (không banner/logo/nút/thẻ con/link):
+    // hạ xuống tin chữ thường để hiện bong bóng chữ như Zalo Web/điện thoại (#166).
+    // Chỉ áp cho nguồn ZinstantLocal (đã qua template/data_url) — thẻ webcontent OA
+    // thường giữ nguyên rich card như trước.
+    if let Some(r) = rich.as_ref() {
+        let text_only = r.source == zalo_app::rich::RichSource::ZinstantLocal
+            && r.title.trim().is_empty()
+            && r.subtitle.trim().is_empty()
+            && r.banner.is_empty()
+            && r.logo.is_empty()
+            && r.logo_dark.is_none()
+            && r.banner_dark.is_none()
+            && r.data_url.is_empty()
+            && r.links.is_empty()
+            && r.cards.is_empty()
+            && r.greeting.is_none()
+            && !r.blocks.is_empty()
+            && r.blocks.iter().all(|b| {
+                matches!(
+                    b,
+                    zalo_app::rich::RichBlock::Paragraph(_)
+                        | zalo_app::rich::RichBlock::Heading(_)
+                )
+            });
+        if text_only {
+            let flat = r
+                .blocks
+                .iter()
+                .filter_map(|b| match b {
+                    zalo_app::rich::RichBlock::Paragraph(i)
+                    | zalo_app::rich::RichBlock::Heading(i) => {
+                        let s = i.plain().to_string();
+                        (!s.trim().is_empty()).then_some(s)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            if !flat.trim().is_empty() {
+                text = flat;
+                rich = None;
+            }
+        }
+    }
     // Nếu thẻ OA/ZInstant chưa có tiêu đề (hoặc chỉ có nhãn giữ chỗ "Thẻ Zalo")
     // nhưng cột `text` đã có tiêu đề thật từ preview/sync → dùng ngay làm tiêu đề.
     if let Some(r) = rich.as_mut() {
@@ -3627,7 +3685,7 @@ pub async fn save_media_to_cloud(cloud_id: &str, url: &str, filename: &str) -> R
     if res.is_ok() {
         invalidate_thread_msg_cache(cloud_id);
     }
-    res
+    res.map_err(localize_send_error)
 }
 
 // ---------------------------------------------------------------------------
@@ -4608,6 +4666,49 @@ pub async fn set_alias(uid: &str, alias: &str) -> Result<(), String> {
 
 pub use zalo_app::media::{FolderSendMeta, PhotoGroupMeta};
 
+/// Định dạng thông báo vượt dung lượng theo MB nhị phân khớp `fmt_size`:
+/// làm tròn 2 chữ số, nhưng khi hai vế bằng nhau thì mở rộng 6 chữ số.
+fn format_file_too_large(size: u64, limit: u64, lang: crate::i18n::Lang) -> String {
+    const BYTES_PER_MB: f64 = 1024.0 * 1024.0;
+    const DISPLAY_DECIMALS: usize = 2;
+    const BYTE_DECIMALS: usize = 6;
+    let size_mb = size as f64 / BYTES_PER_MB;
+    let limit_mb = limit as f64 / BYTES_PER_MB;
+    let precision =
+        if format!("{size_mb:.DISPLAY_DECIMALS$}") == format!("{limit_mb:.DISPLAY_DECIMALS$}") {
+            BYTE_DECIMALS
+        } else {
+            DISPLAY_DECIMALS
+        };
+    match lang {
+        crate::i18n::Lang::Vi => format!(
+            "Tệp quá lớn ({size_mb:.precision$} MB). Giới hạn cho loại tệp này là {limit_mb:.precision$} MB."
+        ),
+        crate::i18n::Lang::En => format!(
+            "File too large ({size_mb:.precision$} MB). The limit for this file type is {limit_mb:.precision$} MB."
+        ),
+    }
+}
+
+/// Dịch mã lỗi cấu trúc `file_too_large:{size}:{limit}` của backend `zalo-app`
+/// sang thông báo i18n tại facade; lỗi khác giữ nguyên văn.
+fn localize_send_error_for(err: String, lang: crate::i18n::Lang) -> String {
+    let Some(rest) = err.strip_prefix(zalo_app::media::FILE_TOO_LARGE_PREFIX) else {
+        return err;
+    };
+    let Some((size_s, limit_s)) = rest.split_once(':') else {
+        return err;
+    };
+    match (size_s.parse::<u64>(), limit_s.parse::<u64>()) {
+        (Ok(size), Ok(limit)) => format_file_too_large(size, limit, lang),
+        _ => err,
+    }
+}
+
+fn localize_send_error(err: String) -> String {
+    localize_send_error_for(err, crate::i18n::current())
+}
+
 pub async fn send_folder(
     tid: &str,
     zip_path: &str,
@@ -4617,7 +4718,7 @@ pub async fn send_folder(
     if res.is_ok() {
         invalidate_thread_msg_cache(tid);
     }
-    res
+    res.map_err(localize_send_error)
 }
 
 pub async fn send_file(tid: &str, path: &str) -> Result<(), String> {
@@ -4625,7 +4726,7 @@ pub async fn send_file(tid: &str, path: &str) -> Result<(), String> {
     if res.is_ok() {
         invalidate_thread_msg_cache(tid);
     }
-    res
+    res.map_err(localize_send_error)
 }
 
 pub async fn send_file_with_caption(tid: &str, path: &str, caption: &str) -> Result<(), String> {
@@ -4633,7 +4734,7 @@ pub async fn send_file_with_caption(tid: &str, path: &str, caption: &str) -> Res
     if res.is_ok() {
         invalidate_thread_msg_cache(tid);
     }
-    res
+    res.map_err(localize_send_error)
 }
 
 pub async fn send_file_with_options(
@@ -4641,15 +4742,16 @@ pub async fn send_file_with_options(
     path: &str,
     caption: &str,
     photo_group: Option<&PhotoGroupMeta>,
+    mentions: Option<&Value>,
 ) -> Result<(), String> {
     let res = core()
-        .send_file_with_options(tid, path, caption, photo_group)
+        .send_file_with_options(tid, path, caption, photo_group, mentions)
         .await
         .map(|_| ());
     if res.is_ok() {
         invalidate_thread_msg_cache(tid);
     }
-    res
+    res.map_err(localize_send_error)
 }
 
 /// Nhận diện tin nhắn thư mục chuẩn Zalo PC trong `params` của `share.file` (`fType == 2` hoặc
@@ -5017,7 +5119,14 @@ fn thread_from_value(v: &Value, pin_ids: &[String], mute_ids: &[String]) -> Thre
         last_ts: num_of(v, "lastTs"),
         unread: num_of(v, "unread"),
         pin_protected: false,
-        avatar: str_of(v, "avatar"),
+        avatar: {
+            let a = str_of(v, "avatar");
+            if a.is_empty() {
+                str_of(v, "avt")
+            } else {
+                a
+            }
+        },
         group,
         oa: bool_of(v, "oa"),
         member: num_of(v, "member"),
@@ -5222,6 +5331,22 @@ pub struct NotificationItem {
 
 /// Tổng hợp sự kiện thật cho màn Thông báo: lời mời kết bạn đang chờ, nhắc hẹn từ API & lịch sử,
 /// cuộc gọi nhỡ/gần đây, bình chọn nhóm, bạn mới, @mention và hội thoại chưa đọc.
+/// Chuẩn hoá mã nhắc hẹn cũ (`rem-api:<id>`, `rem-<id>`) về 1 khoá thống nhất `rem:<id>`
+/// để trạng thái đã đọc không bị lệch giữa nhánh API và nhánh SQLite khi khởi động lại.
+fn canonical_notif_id(raw: &str) -> String {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix("rem-api:") {
+        return format!("rem:{rest}");
+    }
+    if let Some(rest) = s.strip_prefix("rem:rem-") {
+        return format!("rem:{rest}");
+    }
+    if let Some(rest) = s.strip_prefix("rem-") {
+        return format!("rem:{rest}");
+    }
+    s.to_string()
+}
+
 /// Đọc trạng thái đã xem thông báo bền vững của tài khoản hiện tại từ SQLite `settings`.
 pub fn load_notif_read_state() -> (i64, std::collections::HashSet<String>) {
     let seen_ts = core()
@@ -5235,28 +5360,46 @@ pub fn load_notif_read_state() -> (i64, std::collections::HashSet<String>) {
         .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
         .unwrap_or_default()
         .into_iter()
+        .map(|id| canonical_notif_id(&id))
+        .filter(|id| !id.is_empty())
         .collect();
     (seen_ts, read_ids)
 }
 
+static NOTIF_READ_SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Lưu bền vững mốc `notifs_seen_ts` & danh sách ID thông báo đã xem vào SQLite `settings`
 /// trên luồng nền `spawn_blocking` (0ms chặn luồng UI chính GPUI).
+/// Luôn hợp nhất với bản đã lưu trong SQLite (lấy `max(seen_ts)` + hợp tập `read_ids`)
+/// để thao tác đọc sớm trước khi hydrate không bao giờ ghi đè `notifs_seen_ts = 0` hay làm mất ID đã đọc.
 pub fn save_notif_read_state(seen_ts: i64, read_ids: &std::collections::HashSet<String>) {
-    let mut vec: Vec<String> = read_ids.iter().cloned().collect();
-    vec.sort();
-    if vec.len() > 240 {
-        vec.drain(0..vec.len() - 240);
-    }
-    let json_opt = serde_json::to_string(&vec).ok();
+    let incoming: Vec<String> = read_ids
+        .iter()
+        .map(|id| canonical_notif_id(id))
+        .filter(|id| !id.is_empty())
+        .collect();
+    let seq = NOTIF_READ_SAVE_SEQ
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        .wrapping_add(1);
     let expected_gen = current_session_gen();
     crate::app::tokio_rt().spawn_blocking(move || {
-        if current_session_gen() != expected_gen {
+        if current_session_gen() != expected_gen
+            || NOTIF_READ_SAVE_SEQ.load(std::sync::atomic::Ordering::SeqCst) != seq
+        {
             return;
+        }
+        let (prev_seen, mut merged) = load_notif_read_state();
+        let eff_seen = prev_seen.max(seen_ts);
+        merged.extend(incoming);
+        let mut vec: Vec<String> = merged.into_iter().collect();
+        vec.sort();
+        if vec.len() > 1024 {
+            vec.drain(0..vec.len() - 1024);
         }
         core()
             .db
-            .set_setting("notifs_seen_ts", &seen_ts.to_string());
-        if let Some(json) = json_opt {
+            .set_setting("notifs_seen_ts", &eff_seen.to_string());
+        if let Ok(json) = serde_json::to_string(&vec) {
             core().db.set_setting("notifs_read_ids", &json);
         }
     });
@@ -5426,12 +5569,10 @@ async fn load_notifications_inner(
 
     for (tid, tname, tav, items) in rem_results {
         for r in items {
-            let key = format!("rem-api:{}", r.id);
+            let key = canonical_notif_id(&format!("rem:{}", r.id));
             if r.title.trim().is_empty() || !seen.insert(key.clone()) {
                 continue;
             }
-            // Tránh trùng nhắc hẹn cùng id với nhánh SQLite (`rem-{id}`).
-            seen.insert(format!("rem:rem-{}", r.id));
             out.push(NotificationItem {
                 id: key,
                 kind: "reminder".into(),
@@ -5454,14 +5595,14 @@ async fn load_notifications_inner(
     // 4) Sự kiện thật từ SQLite (nhắc hẹn, cuộc gọi nhỡ/gần đây, bình chọn nhóm, bạn mới, @mention)
     // Bỏ qua hoạt động / @mention / cuộc gọi đến từ các hội thoại đã tắt thông báo (muted/hidden).
     for ev in activity_res.unwrap_or_default() {
-        let id = str_of(&ev, "id");
+        let raw_id = str_of(&ev, "id");
         let kind = str_of(&ev, "kind");
-        let dedup = if kind == "reminder" {
-            format!("rem:{id}")
+        let id = if kind == "reminder" {
+            canonical_notif_id(&raw_id)
         } else {
-            id.clone()
+            raw_id
         };
-        if id.is_empty() || !seen.insert(dedup) {
+        if id.is_empty() || !seen.insert(id.clone()) {
             continue;
         }
         let tid = str_of(&ev, "thread_id");
@@ -5494,12 +5635,8 @@ async fn load_notifications_inner(
         });
     }
 
-    // Lời mời kết bạn đang chờ lên đầu, sau đó sắp xếp giảm dần theo thời gian thực.
-    out.sort_by(|a, b| {
-        let pa = if a.kind == "friend_req" { 0 } else if a.missed { 1 } else { 2 };
-        let pb = if b.kind == "friend_req" { 0 } else if b.missed { 1 } else { 2 };
-        pa.cmp(&pb).then_with(|| b.ts.cmp(&a.ts))
-    });
+    // Sắp xếp toàn bộ thông báo đúng theo trình tự thời gian (mới nhất lên đầu).
+    out.sort_by(|a, b| b.ts.cmp(&a.ts).then_with(|| a.id.cmp(&b.id)));
     out.truncate(80);
     out
 }
@@ -5611,6 +5748,77 @@ pub async fn group_disperse(gid: &str) -> Result<(), String> {
 
 pub async fn group_link(gid: &str, action: &str) -> Result<String, String> {
     core().group_link(gid, action).await
+}
+
+/// Thông tin nhóm xem trước từ link mời công khai (`/api/group/link/ginfo`, #122).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GroupLinkInfo {
+    pub group_id: String,
+    pub global_id: String,
+    pub name: String,
+    pub desc: String,
+    pub avatar: String,
+    pub full_avatar: String,
+    pub total_member: i64,
+}
+
+fn parse_group_link_info(v: &Value) -> GroupLinkInfo {
+    GroupLinkInfo {
+        group_id: str_of(v, "groupId"),
+        global_id: str_of(v, "globalId"),
+        name: str_of(v, "name"),
+        desc: str_of(v, "desc"),
+        avatar: str_of(v, "avt"),
+        full_avatar: str_of(v, "fullAvt"),
+        total_member: num_of(v, "totalMember"),
+    }
+}
+
+/// Giải mã một globalId 32 ký tự sang uid số (rỗng nếu không giải được).
+pub async fn decrypt_global_id(gid: &str) -> String {
+    core()
+        .decrypt_global_ids(&[gid.to_string()])
+        .await
+        .get(gid)
+        .cloned()
+        .unwrap_or_default()
+}
+
+pub async fn group_link_info(link: &str) -> Result<GroupLinkInfo, String> {
+    let v = core().group_link_info(link).await?;
+    Ok(parse_group_link_info(&v))
+}
+
+/// Tham gia nhóm qua link mời; trả `error_code` từ server
+/// (0 = thành công, 240 = nhóm bật phê duyệt, 178 = đã là thành viên).
+pub async fn join_group_by_link(link: &str) -> Result<i64, String> {
+    let v = core().join_group_by_link(link).await?;
+    Ok(v.get("error_code").and_then(Value::as_i64).unwrap_or(0))
+}
+
+/// Mã mời nếu `url` là link tham gia nhóm Zalo (`zalo.me/g/<code>`), để mở
+/// xem trước trong app thay vì trình duyệt (#122). Chấp nhận cả dạng thiếu scheme.
+pub fn group_invite_link_code(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let after_host = rest
+        .strip_prefix("zalo.me/")
+        .or_else(|| rest.strip_prefix("www.zalo.me/"))?;
+    let code = after_host.strip_prefix("g/")?;
+    let code = code
+        .split(['?', '#', '/'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if code.is_empty() {
+        None
+    } else {
+        Some(code)
+    }
 }
 
 pub async fn update_group_settings(gid: &str, settings: &GroupSettings) -> Result<(), String> {
@@ -5935,19 +6143,32 @@ pub async fn reminders(tid: &str) -> Vec<Reminder> {
     let list = v
         .get("data")
         .map(|d| {
-            if let Some(a) = d.as_array() {
+            let owned;
+            let node = match d {
+                Value::String(s) => {
+                    owned = parse_jsonish(s);
+                    &owned
+                }
+                other => other,
+            };
+            if let Some(a) = node.as_array() {
                 a.clone()
             } else {
-                d.get("items")
-                    .or_else(|| d.get("reminders"))
-                    .or_else(|| d.get("data"))
+                node.get("items")
+                    .or_else(|| node.get("reminders"))
+                    .or_else(|| node.get("data"))
                     .and_then(|x| x.as_array())
                     .cloned()
                     .unwrap_or_default()
             }
         })
         .unwrap_or_default();
-    list.iter()
+    let out: Vec<Reminder> = list
+        .iter()
+        .filter(|r| {
+            r.get("deleted").and_then(Value::as_bool) != Some(true)
+                && r.get("status").and_then(Value::as_i64) != Some(-1)
+        })
         .map(|r| {
             let params = match r.get("params") {
                 Some(Value::String(s)) => parse_jsonish(s),
@@ -6001,7 +6222,14 @@ pub async fn reminders(tid: &str) -> Vec<Reminder> {
             }
         })
         .filter(|r| !r.id.is_empty() || !r.title.is_empty())
-        .collect()
+        .collect();
+    let live_ids: Vec<String> = out
+        .iter()
+        .map(|r| r.id.clone())
+        .filter(|id| !id.is_empty())
+        .collect();
+    core().db.reconcile_live_reminders(tid, &live_ids);
+    out
 }
 
 #[allow(dead_code)]
@@ -6018,6 +6246,18 @@ pub async fn reminder_create_at(tid: &str, title: &str, start_ms: i64) -> Result
 
 pub async fn reminder_remove(tid: &str, rid: &str) -> Result<(), String> {
     core().reminder_remove(tid, rid).await.map(|_| ())
+}
+
+pub async fn reminder_edit(
+    tid: &str,
+    rid: &str,
+    title: &str,
+    start_ms: i64,
+) -> Result<(), String> {
+    core()
+        .reminder_edit(tid, rid, title, start_ms, "⏰")
+        .await
+        .map(|_| ())
 }
 
 // ---------------------------------------------------------------------------
@@ -10150,5 +10390,91 @@ mod tests {
         let att_zip = m_zip.attachment.expect("zip attachment");
         assert!(!att_zip.is_folder);
         assert_eq!(att_zip.file_count, 0);
+    }
+
+    #[test]
+    fn oa_maincontent_text_only_message_flattens_to_plain_text() {
+        let bundle_data = json!({
+            "mainContent": {
+                "imgUrl": "",
+                "title": "",
+                "description": "Chào mừng Quý khách đã đến với kênh hỗ trợ.",
+                "buttons": []
+            },
+            "buttons": []
+        })
+        .to_string();
+        let item = json!({
+            "zinstantdata_id": "templateId=16471",
+            "data_type": 2,
+            "bundle_data": bundle_data,
+            "data_url": "https://zinst-stc.zadn.vn/static/x"
+        });
+        let custom = json!({
+            "msg": {"vi": "Bạn có một tin nhắn mới"},
+            "highLightsV2": []
+        });
+        let params = json!({ "item": item, "customMsg": custom }).to_string();
+        let content = json!({
+            "title": "", "description": "", "href": "", "thumb": "", "action": "",
+            "params": params
+        })
+        .to_string();
+        let m = message_from_row(&json!({
+            "msg_type": "chat.webcontent",
+            "content": content,
+            "text": "Bạn có một tin nhắn mới",
+            "from": "them",
+            "sender": "OA",
+            "ts": 1_i64,
+        }));
+        assert!(m.rich.is_none(), "thẻ chỉ-có-chữ phải hạ xuống tin thường: {:?}", m.rich);
+        assert!(m.text.contains("Chào mừng Quý khách"), "text phải là mô tả thật: {}", m.text);
+        assert!(!m.text.contains("Bạn có một tin nhắn mới"));
+    }
+
+    #[test]
+    fn file_too_large_error_is_localized_at_facade() {
+        use crate::i18n::Lang;
+        assert_eq!(
+            localize_send_error_for("file_too_large:10485761:10485760".into(), Lang::Vi),
+            "Tệp quá lớn (10.000001 MB). Giới hạn cho loại tệp này là 10.000000 MB."
+        );
+        assert_eq!(
+            localize_send_error_for("file_too_large:10485761:10485760".into(), Lang::En),
+            "File too large (10.000001 MB). The limit for this file type is 10.000000 MB."
+        );
+        assert_eq!(
+            localize_send_error_for("file_too_large:15500000:10485760".into(), Lang::En),
+            "File too large (14.78 MB). The limit for this file type is 10.00 MB."
+        );
+        assert_eq!(
+            localize_send_error_for("đăng nhập trước đã bạn ơi".into(), Lang::En),
+            "đăng nhập trước đã bạn ơi"
+        );
+        assert_eq!(
+            localize_send_error_for("file_too_large:abc:def".into(), Lang::Vi),
+            "file_too_large:abc:def"
+        );
+    }
+
+    #[test]
+    fn group_invite_link_code_matches_zalo_me_g_only() {
+        assert_eq!(
+            group_invite_link_code("https://zalo.me/g/abc123XYZ"),
+            Some("abc123XYZ".into())
+        );
+        assert_eq!(
+            group_invite_link_code("zalo.me/g/xyz789?from=chat"),
+            Some("xyz789".into())
+        );
+        assert_eq!(
+            group_invite_link_code("https://www.zalo.me/g/code42/extra"),
+            Some("code42".into())
+        );
+        assert_eq!(group_invite_link_code("https://zalo.me/g/"), None);
+        assert_eq!(group_invite_link_code("https://example.com/g/abc"), None);
+        assert_eq!(group_invite_link_code("https://zalo.me/someuser"), None);
+        assert_eq!(group_invite_link_code("not a url"), None);
     }
 }

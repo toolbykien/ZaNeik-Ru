@@ -1190,7 +1190,7 @@ impl InfoPanelView {
                     .hover(move |s| s.bg(pal.surface3))
                     .on_click(move |_, _, cx| {
                         st_close.update(cx, |s, cx| {
-                            s.show_info = false;
+                            s.set_show_info(false);
                             cx.notify();
                         });
                     })
@@ -1683,7 +1683,7 @@ impl Render for InfoPanelView {
                     .hover(move |s| s.bg(pal.surface3))
                     .on_click(move |_, _, cx| {
                         st_close.update(cx, |s, cx| {
-                            s.show_info = false;
+                            s.set_show_info(false);
                             cx.notify();
                         });
                     })

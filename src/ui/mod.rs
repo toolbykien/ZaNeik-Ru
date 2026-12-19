@@ -827,6 +827,7 @@ impl RootShell {
                     || s.logout_confirm
                     || s.react_detail.is_some()
                     || s.msg_detail.is_some()
+                    || s.group_link_preview.is_some()
                     || s.create_group_open
                     || s.invite_group_open
                     || s.group_call_pick_open
@@ -862,7 +863,7 @@ impl RootShell {
                     return true;
                 }
                 if s.show_info {
-                    s.show_info = false;
+                    s.set_show_info(false);
                     cx.notify();
                     return true;
                 }

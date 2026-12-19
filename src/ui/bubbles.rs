@@ -1236,8 +1236,269 @@ pub fn recalled_orig_media(m: &api::Message) -> Option<(String, String, bool)> {
     extract(&v)
 }
 
-/// Phân tích thẻ nhắc hẹn (`chat.ecard` / `chat.webcontent` template 11366/10709).
+/// Trích `reminderId`/`topicId` thật và `startTime` từ JSON thô của tin nhắn nhắc hẹn
+/// (tránh dùng nhầm `m.id` là `msgId` gây lỗi `-20012` khi gọi API xoá/sửa nhắc hẹn).
+fn extract_reminder_meta_from_raw(v: Option<&Value>, href_raw: &str) -> (String, i64) {
+    fn id_str(val: Option<&Value>) -> String {
+        match val {
+            Some(Value::String(s)) => s.trim().to_string(),
+            Some(Value::Number(n)) => n.to_string(),
+            _ => String::new(),
+        }
+    }
+    fn scan(node: &Value, out_id: &mut String, out_ts: &mut i64, depth: u8) {
+        if depth > 6 {
+            return;
+        }
+        match node {
+            Value::String(s) => {
+                let st = s.trim();
+                if (st.starts_with('{') || st.starts_with('['))
+                    && (st.contains("reminderId")
+                        || st.contains("topicId")
+                        || st.contains("startTime")
+                        || st.contains("actions")
+                        || st.contains("bundle_data"))
+                {
+                    if let Ok(parsed) = serde_json::from_str::<Value>(st) {
+                        scan(&parsed, out_id, out_ts, depth + 1);
+                    }
+                }
+            }
+            Value::Object(map) => {
+                if out_id.is_empty() {
+                    for k in ["reminderId", "topicId"] {
+                        let cand = id_str(map.get(k));
+                        if !cand.is_empty() && cand != "0" {
+                            *out_id = cand;
+                            break;
+                        }
+                    }
+                }
+                if *out_ts <= 0 {
+                    if let Some(st) = map.get("startTime").and_then(Value::as_i64) {
+                        if st > 0 {
+                            *out_ts = st;
+                        }
+                    }
+                }
+                for (k, val) in map {
+                    if matches!(
+                        k.as_str(),
+                        "params" | "actions" | "data" | "item" | "bundle_data" | "extra"
+                    ) {
+                        scan(val, out_id, out_ts, depth + 1);
+                    }
+                }
+            }
+            Value::Array(arr) => {
+                for item in arr {
+                    scan(item, out_id, out_ts, depth + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut rid = String::new();
+    let mut due_ts = 0i64;
+    if let Some(root) = v {
+        scan(root, &mut rid, &mut due_ts, 0);
+    }
+    if rid.is_empty() && !href_raw.is_empty() {
+        for key in ["reminderId=", "topicId="] {
+            if let Some(pos) = href_raw.find(key) {
+                let tail = &href_raw[pos + key.len()..];
+                let cand = tail.split(['&', '#', ' ']).next().unwrap_or("").trim();
+                if !cand.is_empty() && cand != "0" {
+                    rid = cand.to_string();
+                    break;
+                }
+            }
+        }
+    }
+    (rid, due_ts)
+}
+
+/// Phân tích tin nhắn chỉnh sửa nhắc hẹn ("<Tên> đổi thời gian nhắc hẹn <Tiêu đề> thành <Giờ>" /
+/// "<Tên> đã sửa nhắc hẹn…") thành `ReminderDetailState` để dựng thẻ nhắc hẹn mới nhất.
+fn reminder_edit_of(m: &api::Message, lang: Lang) -> Option<ReminderDetailState> {
+    let raw = m.raw.trim();
+    let low_text = m.text.to_lowercase();
+    let low_raw = raw.to_ascii_lowercase();
+    let is_deleted = low_text.contains("xóa nhắc hẹn")
+        || low_text.contains("xoá nhắc hẹn")
+        || low_text.contains("deleted reminder")
+        || low_raw.contains("templateid=11397");
+    if is_deleted {
+        return None;
+    }
+    let is_edit = low_text.contains("đổi thời gian nhắc hẹn")
+        || low_text.contains("sửa nhắc hẹn")
+        || low_text.contains("sửa một nhắc hẹn")
+        || low_text.contains("cập nhật nhắc hẹn")
+        || low_text.contains("đổi nội dung nhắc hẹn")
+        || low_text.contains("edited reminder")
+        || low_text.contains("changed reminder")
+        || low_raw.contains("edit_reminder")
+        || low_raw.contains("update_reminder");
+    if !is_edit {
+        return None;
+    }
+    let v = serde_json::from_str::<Value>(raw).ok();
+    let href_raw = v
+        .as_ref()
+        .and_then(|o| o.get("href").and_then(|x| x.as_str()))
+        .unwrap_or("");
+    let (real_rid, real_due_ts) = extract_reminder_meta_from_raw(v.as_ref(), href_raw);
+    let hls = system_highlights(raw);
+    let actor = if m.mine {
+        t(lang, "Bạn", "You").to_string()
+    } else if let Some((name, _, _)) = hls.first() {
+        name.trim().to_string()
+    } else if !m.sender.trim().is_empty() {
+        m.sender.trim().to_string()
+    } else {
+        t(lang, "Thành viên", "Member").to_string()
+    };
+    let clean_msg = m
+        .text
+        .trim()
+        .trim_end_matches("Xem")
+        .trim_end_matches("View")
+        .trim()
+        .trim_end_matches('.')
+        .trim();
+    // Trích tiêu đề từ highlight thứ 2 hoặc chuỗi giữa "nhắc hẹn " và " thành ".
+    let title = hls
+        .iter()
+        .skip(1)
+        .find(|(n, ty, _)| *ty != 0 && !n.trim().is_empty() && !n.contains(':'))
+        .map(|(n, _, _)| n.trim().to_string())
+        .or_else(|| {
+            let low = clean_msg.to_lowercase();
+            let pos = low.find("nhắc hẹn ")?;
+            let after = clean_msg[pos + "nhắc hẹn ".len()..].trim();
+            let t_part = after
+                .split(" thành ")
+                .next()
+                .unwrap_or(after)
+                .trim();
+            (!t_part.is_empty()).then(|| t_part.to_string())
+        })
+        .unwrap_or_else(|| clean_msg.to_string());
+    let due_text = if real_due_ts > 0 {
+        fmt_time(real_due_ts)
+    } else if let Some((_, after_thanh)) = clean_msg.rsplit_once(" thành ") {
+        after_thanh.trim().to_string()
+    } else {
+        fmt_time(m.ts)
+    };
+    let repeat_label = if m.mine {
+        t(lang, "Bạn đã sửa một nhắc hẹn", "You edited a reminder").to_string()
+    } else if lang.is_en() {
+        format!("{actor} edited a reminder")
+    } else {
+        format!("{actor} đã sửa một nhắc hẹn")
+    };
+    Some(ReminderDetailState {
+        id: real_rid,
+        title,
+        creator: actor,
+        created_ts: m.ts,
+        due_text,
+        due_ts: if real_due_ts > 0 { real_due_ts } else { m.ts },
+        repeat_label,
+    })
+}
+
+/// Khoá gom nhóm nhắc hẹn theo `(id_key, title_key)` để `build_rows`
+/// chỉ hiển thị thẻ lớn ở tin nhắc hẹn mới nhất và thu gọn các thẻ cũ / đã bị xoá thành dòng cập nhật.
+pub fn reminder_dedup_keys(m: &api::Message) -> Option<(Option<String>, Option<String>)> {
+    let rem = reminder_of(m, Lang::Vi)?;
+    let id_k = (!rem.id.trim().is_empty()).then(|| format!("id:{}", rem.id.trim()));
+    let title_k = {
+        let t = rem.title.trim().to_lowercase();
+        (!t.is_empty()).then(|| format!("title:{t}"))
+    };
+    if id_k.is_some() || title_k.is_some() {
+        Some((id_k, title_k))
+    } else {
+        None
+    }
+}
+
+/// Trích `(id_key, title_key)` từ tin nhắn hệ thống báo xoá nhắc hẹn (cả 1-1 lẫn nhóm)
+/// để `build_rows` thu gọn banner nhắc hẹn cũ của đúng nhắc hẹn vừa bị xoá thành dòng cập nhật.
+pub fn reminder_deleted_keys(m: &api::Message) -> Option<(Option<String>, Option<String>)> {
+    let low_text = m.text.to_lowercase();
+    let low_raw = m.raw.to_lowercase();
+    let is_del = low_text.contains("xóa nhắc hẹn")
+        || low_text.contains("xoá nhắc hẹn")
+        || low_text.contains("deleted reminder")
+        || low_text.contains("deleted a reminder")
+        || low_raw.contains("templateid=11397")
+        || low_raw.contains("action.group.delete.reminder")
+        || low_raw.contains("delete_reminder")
+        || low_raw.contains("remove_reminder");
+    if !is_del {
+        return None;
+    }
+    let v = serde_json::from_str::<Value>(m.raw.trim()).ok();
+    let href_raw = v
+        .as_ref()
+        .and_then(|o| o.get("href").and_then(|x| x.as_str()))
+        .unwrap_or("");
+    let (real_rid, _) = extract_reminder_meta_from_raw(v.as_ref(), href_raw);
+    let id_k = (!real_rid.trim().is_empty()).then(|| format!("id:{}", real_rid.trim()));
+
+    let mut title = String::new();
+    for marker in [
+        "đã xóa nhắc hẹn",
+        "đã xoá nhắc hẹn",
+        "xóa nhắc hẹn",
+        "xoá nhắc hẹn",
+        "deleted a reminder",
+        "deleted reminder",
+    ] {
+        if let Some(pos) = low_text.find(marker) {
+            let after = low_text
+                .get(pos + marker.len()..)
+                .unwrap_or("")
+                .trim()
+                .trim_end_matches("tạo mới")
+                .trim_end_matches("create new")
+                .trim_end_matches("xem")
+                .trim_end_matches("view")
+                .trim_matches(|c: char| {
+                    matches!(c, ' ' | '.' | ',' | ':' | '-' | '–' | '—' | '"' | '\'' | '“' | '”')
+                })
+                .trim();
+            if !after.is_empty() {
+                title = after.to_string();
+                break;
+            }
+        }
+    }
+    if title.is_empty() {
+        if let Some(t) = v
+            .as_ref()
+            .and_then(|o| o.get("title").and_then(|x| x.as_str()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            title = t.to_lowercase();
+        }
+    }
+    let title_k = (!title.is_empty()).then(|| format!("title:{title}"));
+    Some((id_k, title_k))
+}
+
+/// Phân tích thẻ nhắc hẹn (`chat.ecard` / `chat.webcontent` template 11366/10709 hoặc tin sửa nhắc hẹn).
 pub fn reminder_of(m: &api::Message, lang: Lang) -> Option<ReminderDetailState> {
+    if let Some(edited) = reminder_edit_of(m, lang) {
+        return Some(edited);
+    }
     let raw = m.raw.trim();
     let v = serde_json::from_str::<Value>(raw).ok();
     let title_raw = v
@@ -1335,13 +1596,14 @@ pub fn reminder_of(m: &api::Message, lang: Lang) -> Option<ReminderDetailState> 
         } else {
             t(lang, "Thành viên", "Member").to_string()
         };
+        let (real_rid, real_due_ts) = extract_reminder_meta_from_raw(v.as_ref(), href_raw);
         return Some(ReminderDetailState {
-            id: m.id.clone(),
+            id: real_rid,
             title,
             creator,
             created_ts: m.ts,
             due_text,
-            due_ts: m.ts,
+            due_ts: if real_due_ts > 0 { real_due_ts } else { m.ts },
             repeat_label,
         });
     }
@@ -1382,13 +1644,14 @@ pub fn reminder_of(m: &api::Message, lang: Lang) -> Option<ReminderDetailState> 
     } else {
         t(lang, "Thành viên", "Member").to_string()
     };
+    let (real_rid, real_due_ts) = extract_reminder_meta_from_raw(v.as_ref(), href_raw);
     Some(ReminderDetailState {
-        id: m.id.clone(),
+        id: real_rid,
         title,
         creator,
         created_ts: m.ts,
         due_text,
-        due_ts: m.ts,
+        due_ts: if real_due_ts > 0 { real_due_ts } else { m.ts },
         repeat_label,
     })
 }
@@ -1695,7 +1958,7 @@ pub fn render_message_row(
 
                 // Thẻ nhắc hẹn (`reminder_of`) — căn giữa dòng chat
                 if let Some(rem) = reminder_of(&msg, lang) {
-                    return render_reminder_row(store, *idx, &msg, rem, pal, lang);
+                    return render_reminder_row(store, *idx, &msg, rem, pal, lang, cx);
                 }
             }
 
@@ -2419,6 +2682,16 @@ pub fn render_message_row(
                         set_msg_hover(&st_row_mm, msg_idx, true, cx);
                     }
                 });
+
+            if !select_mode && !is_recalled && !is_masked_hidden {
+                let st_dbl = store.clone();
+                outer = outer.on_mouse_down(MouseButton::Left, move |ev, _, cx| {
+                    if ev.click_count == 2 {
+                        cx.stop_propagation();
+                        chat_actions::reply_to_msg(st_dbl.clone(), msg_idx, cx);
+                    }
+                });
+            }
 
             if select_mode {
                 let st_sel = store.clone();
@@ -5984,6 +6257,74 @@ fn render_poll_bubble(
 // Reminder Bubble Row
 // ---------------------------------------------------------------------------
 
+fn civil_month_day_vi(ts_ms: i64, lang: Lang) -> (String, String) {
+    let secs = ts_ms / 1000 + 7 * 3600;
+    let days = secs.div_euclid(86_400);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    let m_lbl = if lang.is_en() {
+        match m {
+            1 => "JAN",
+            2 => "FEB",
+            3 => "MAR",
+            4 => "APR",
+            5 => "MAY",
+            6 => "JUN",
+            7 => "JUL",
+            8 => "AUG",
+            9 => "SEP",
+            10 => "OCT",
+            11 => "NOV",
+            _ => "DEC",
+        }
+        .to_string()
+    } else {
+        format!("THG {m}")
+    };
+    (m_lbl, format!("{d:02}"))
+}
+
+fn open_reminder_detail_resolved(
+    store: &Entity<AppStore>,
+    mut detail: ReminderDetailState,
+    cx: &mut App,
+) {
+    store.update(cx, |s, cx| {
+        let exact_match = !detail.id.is_empty() && s.reminders.iter().any(|r| r.id == detail.id);
+        let resolved = if exact_match {
+            s.reminders.iter().find(|r| r.id == detail.id)
+        } else if detail.id.is_empty() {
+            // Chỉ khớp theo tiêu đề khi tin nhắn gốc không mang `reminderId`.
+            // Tuyệt đối không rơi sang `s.reminders.first()` khi nhắc hẹn đã bị xoá
+            // để tránh mở nhầm sang nhắc hẹn khác đang còn tồn tại.
+            let want = detail.title.trim().to_lowercase();
+            s.reminders
+                .iter()
+                .find(|r| !want.is_empty() && r.title.trim().to_lowercase() == want)
+        } else {
+            None
+        };
+        if let Some(found) = resolved {
+            detail.id = found.id.clone();
+            if !found.title.trim().is_empty() {
+                detail.title = found.title.clone();
+            }
+            if found.ts > 0 {
+                detail.due_ts = found.ts;
+                detail.due_text = fmt_time(found.ts);
+            }
+        }
+        s.reminder_detail = Some(detail);
+        cx.notify();
+    });
+}
+
 fn render_reminder_row(
     store: &Entity<AppStore>,
     idx: usize,
@@ -5991,9 +6332,40 @@ fn render_reminder_row(
     rem: ReminderDetailState,
     pal: Palette,
     lang: Lang,
+    cx: &App,
 ) -> AnyElement {
     let st = store.clone();
-    let rem_click = rem.clone();
+    // Đồng bộ thông tin mới nhất từ `s.reminders` nếu nhắc hẹn này đang còn sống trên server.
+    let mut display_rem = rem;
+    {
+        let s = store.read(cx);
+        let live = if !display_rem.id.is_empty() {
+            s.reminders.iter().find(|r| r.id == display_rem.id)
+        } else {
+            let want = display_rem.title.trim().to_lowercase();
+            s.reminders
+                .iter()
+                .find(|r| !want.is_empty() && r.title.trim().to_lowercase() == want)
+        };
+        if let Some(found) = live {
+            display_rem.id = found.id.clone();
+            if !found.title.trim().is_empty() {
+                display_rem.title = found.title.clone();
+            }
+            if found.ts > 0 {
+                display_rem.due_ts = found.ts;
+                display_rem.due_text = fmt_time(found.ts);
+            }
+        }
+    }
+    let rem_click = display_rem.clone();
+    let cal_ts = if display_rem.due_ts > 0 {
+        display_rem.due_ts
+    } else {
+        msg.ts
+    };
+    let (month_lbl, day_lbl) = civil_month_day_vi(cal_ts, lang);
+
     div()
         .w_full()
         .py(px(6.0))
@@ -6004,9 +6376,9 @@ fn render_reminder_row(
         .child(
             div()
                 .id(ElementId::Name(SharedString::from(format!("rem-card-{idx}-{}", msg.ts))))
-                .w(px(340.0))
+                .w(px(360.0))
                 .max_w_full()
-                .p(px(11.0))
+                .p(px(12.0))
                 .rounded(px(13.0))
                 .bg(pal.surface)
                 .border_1()
@@ -6017,63 +6389,96 @@ fn render_reminder_row(
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
-                    st.update(cx, |s, cx| {
-                        s.reminder_detail = Some(rem_click.clone());
-                        cx.notify();
-                    });
+                    open_reminder_detail_resolved(&st, rem_click.clone(), cx);
                 })
                 .flex()
-                .items_center()
-                .gap(px(10.0))
+                .flex_col()
+                .gap(px(8.0))
                 .child(
                     div()
-                        .size(px(36.0))
-                        .rounded(px(10.0))
-                        .bg(pal.accent_soft)
                         .flex()
                         .items_center()
-                        .justify_center()
-                        .flex_shrink_0()
-                        .child(icon(IconKind::Clock, 18.0, pal.accent_fg)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
+                        .justify_between()
+                        .gap(px(8.0))
                         .child(
                             div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.muted)
+                                .child(icon(IconKind::Clock, 12.5, pal.accent_fg))
+                                .child(display_rem.repeat_label),
+                        )
+                        .child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(2.5))
+                                .rounded(px(7.0))
+                                .bg(pal.surface2)
                                 .text_size(px(11.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(pal.accent_fg)
-                                .child(rem.repeat_label),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(13.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(pal.text)
-                                .child(rem.title),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(pal.muted)
-                                .child(rem.due_text),
+                                .child(t(lang, "Xem", "View")),
                         ),
                 )
                 .child(
                     div()
-                        .px(px(8.0))
-                        .py(px(4.0))
-                        .rounded(px(7.0))
-                        .bg(pal.surface2)
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(pal.accent_fg)
-                        .child(t(lang, "Xem", "View")),
+                        .flex()
+                        .items_center()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .w(px(48.0))
+                                .py(px(4.0))
+                                .rounded(px(9.0))
+                                .bg(pal.surface2)
+                                .border_1()
+                                .border_color(pal.border)
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .text_size(px(9.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(pal.danger)
+                                        .child(month_lbl),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(18.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(pal.text)
+                                        .child(day_lbl),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(14.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.text)
+                                        .truncate()
+                                        .child(display_rem.title),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(pal.muted)
+                                        .truncate()
+                                        .child(display_rem.due_text),
+                                ),
+                        ),
                 ),
         )
         .into_any_element()
@@ -6296,10 +6701,15 @@ fn render_system_note(
     let low_text = msg.text.to_lowercase();
     let is_unpin = low_text.contains("bỏ ghim") || low_text.contains("unpinned");
     let is_pin = !is_unpin && (low_text.contains("đã ghim") || low_text.contains("pinned"));
-    let is_rem_deleted = msg.kind == "chat.webcontent"
-        && (msg.raw.contains("templateId=11397")
-            || msg.raw.contains("action.group.create.reminder")
-            || low_text.contains("xóa nhắc hẹn"));
+    let low_raw = msg.raw.to_lowercase();
+    let is_rem_deleted = low_text.contains("xóa nhắc hẹn")
+        || low_text.contains("xoá nhắc hẹn")
+        || low_text.contains("deleted reminder")
+        || low_text.contains("deleted a reminder")
+        || low_raw.contains("templateid=11397")
+        || low_raw.contains("action.group.delete.reminder")
+        || low_raw.contains("delete_reminder")
+        || (msg.kind == "chat.webcontent" && msg.raw.contains("action.group.create.reminder"));
     let is_rem_notice = is_rem_deleted || low_text.contains("nhắc hẹn") || low_text.contains("reminder");
     let is_task_notice =
         low_text.contains("nhắc việc") || low_text.contains("giao việc") || low_text.contains("công việc");
@@ -6542,13 +6952,50 @@ fn render_system_note(
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
                     st.update(cx, |s, cx| {
-                        s.show_info = true;
+                        s.set_show_info(true);
                         s.info_tab = 2;
                         cx.notify();
                     });
                     social_actions::load_info_now(st.clone(), cx);
                 })
                 .child(t(lang, "Tạo mới", "Create new")),
+        );
+    } else if is_rem_notice {
+        let st = store.clone();
+        let fallback_rem = reminder_of(msg, lang).unwrap_or_else(|| {
+            let v = serde_json::from_str::<Value>(msg.raw.trim()).ok();
+            let href = v
+                .as_ref()
+                .and_then(|o| o.get("href").and_then(|x| x.as_str()))
+                .unwrap_or("");
+            let (rid, dts) = extract_reminder_meta_from_raw(v.as_ref(), href);
+            ReminderDetailState {
+                id: rid,
+                title: ref_name.clone().unwrap_or_else(|| msg.text.clone()),
+                creator: if msg.mine {
+                    t(lang, "Bạn", "You").to_string()
+                } else {
+                    msg.sender.clone()
+                },
+                created_ts: msg.ts,
+                due_text: fmt_time(if dts > 0 { dts } else { msg.ts }),
+                due_ts: if dts > 0 { dts } else { msg.ts },
+                repeat_label: t(lang, "Nhắc hẹn", "Reminder").to_string(),
+            }
+        });
+        pill = pill.child(
+            div()
+                .id(ElementId::Name(SharedString::from(format!("sys-rem-{seed:x}"))))
+                .pl(px(4.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(pal.accent_fg)
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    open_reminder_detail_resolved(&st, fallback_rem.clone(), cx);
+                })
+                .child(t(lang, "Xem", "View")),
         );
     } else if let Some(rn) = ref_name {
         let st = store.clone();
@@ -6679,6 +7126,7 @@ fn push_rtf_run_into_row(
                             for (ci, uchunk) in split_url_wrap_chunks(url).into_iter().enumerate() {
                                 let url_owned = url.to_string();
                                 let st_hov = store.clone();
+                                let st_link = store.clone();
                                 let lkey_hov = link_key.clone();
                                 let link_id = ElementId::Name(SharedString::from(format!(
                                     "rtf-lnk-{seed:x}-{line_idx}-{}-{ci}",
@@ -6705,7 +7153,7 @@ fn push_rtf_run_into_row(
                                     })
                                     .on_click(move |_, _, cx| {
                                         cx.stop_propagation();
-                                        crate::app::open_external(&url_owned);
+                                        crate::app::social_actions::open_link(&st_link, &url_owned, cx);
                                     });
                                 if run.bold {
                                     el = el.font_weight(FontWeight::BOLD);
@@ -7060,6 +7508,35 @@ fn estimate_plain_line_px(line: &str, font_px: f32, max_inner_w: f32) -> f32 {
     (units * font_px + 20.0).clamp(44.0, cap)
 }
 
+thread_local! {
+    /// (char, family, bold, scaled_px_bits) -> logical glyph width; bounded by distinct chars.
+    static CHAR_W: std::cell::RefCell<std::collections::HashMap<(char, gpui::SharedString, bool, u32), f32>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Đo độ rộng thực từng glyph để TextView ôm sát chữ, quy đổi về logical px tương thích App Zoom.
+fn measure_plain_line_px(line: &str, font_px: f32, max_inner_w: f32, bold: bool, cx: &App) -> f32 {
+    let family = gpui::SharedString::from(crate::ui::theme::current_ui_font_family());
+    let ts = cx.text_system();
+    let mut font = gpui::font(family.clone());
+    if bold {
+        font = font.bold();
+    }
+    let font_id = ts.resolve_font(&font);
+    let size = px(font_px);
+    let size_bits = f32::from(size).to_bits();
+    let w: f32 = CHAR_W.with(|m| {
+        let mut m = m.borrow_mut();
+        line.chars()
+            .map(|ch| {
+                *m.entry((ch, family.clone(), bold, size_bits))
+                    .or_insert_with(|| crate::ui::zoom::logical(ts.layout_width(font_id, size, ch)))
+            })
+            .sum()
+    });
+    (w + 2.0).clamp(44.0, max_inner_w.clamp(120.0, 514.0))
+}
+
 fn estimate_inline_run_px(text: &str, font_px: f32, max_w: f32) -> f32 {
     let mut units = 0.0f32;
     for ch in text.chars() {
@@ -7096,7 +7573,7 @@ fn render_selectable_plain_line(
     } else {
         codes.bind(view, store, None, cx)
     };
-    let fit_w = estimate_plain_line_px(line, font_px, max_inner_w);
+    let fit_w = measure_plain_line_px(line, font_px, max_inner_w, false, cx);
     div()
         .w(px(fit_w))
         .max_w_full()
@@ -7185,6 +7662,7 @@ fn push_inline_parts_into_row(
                             for (ci, uchunk) in split_url_wrap_chunks(url).into_iter().enumerate() {
                                 let url_owned = url.to_string();
                                 let st_hov = store.clone();
+                                let st_link = store.clone();
                                 let lkey_hov = link_key.clone();
                                 let link_id = ElementId::Name(SharedString::from(format!(
                                     "bub-link-{seed:x}-{line_idx}-{}-{ci}",
@@ -7212,7 +7690,7 @@ fn push_inline_parts_into_row(
                                         })
                                         .on_click(move |_, _, cx| {
                                             cx.stop_propagation();
-                                            crate::app::open_external(&url_owned);
+                                            crate::app::social_actions::open_link(&st_link, &url_owned, cx);
                                         })
                                         .child(uchunk.to_string()),
                                 );
@@ -7437,7 +7915,7 @@ fn render_mention_rich_text(
             .collect();
         let fit_w = display_text
             .split('\n')
-            .map(|line| estimate_plain_line_px(line, font_px, max_inner_w))
+            .map(|line| measure_plain_line_px(line, font_px, max_inner_w, true, cx))
             .fold(44.0f32, f32::max);
         let tv_id = ElementId::Name(SharedString::from(format!("mtn-tv-{msg_idx}-{seed:x}")));
         return div()

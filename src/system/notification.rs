@@ -544,12 +544,199 @@ fn show(req: &NotificationRequest) {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[cfg(any(target_os = "macos", test))]
+const NOTIFICATION_ID_PREFIX: &str = "zaneik:";
+#[cfg(any(target_os = "macos", test))]
+const NOTIFICATION_CALL_PREFIX: &str = "zaneik:call:";
+#[cfg(any(target_os = "macos", test))]
+const NOTIFICATION_ID_SEPARATOR: char = ':';
+
+#[cfg(any(target_os = "macos", test))]
+fn notification_identifier(thread_id: &str, dbus_id: u32) -> String {
+    format!("{NOTIFICATION_ID_PREFIX}{thread_id}{NOTIFICATION_ID_SEPARATOR}{dbus_id}")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn thread_id_from_identifier(identifier: &str) -> Option<&str> {
+    if identifier.starts_with(NOTIFICATION_CALL_PREFIX) {
+        return None;
+    }
+    let rest = identifier.strip_prefix(NOTIFICATION_ID_PREFIX)?;
+    let (thread_id, _) = rest.rsplit_once(NOTIFICATION_ID_SEPARATOR)?;
+    (!thread_id.is_empty()).then_some(thread_id)
+}
+
+#[cfg(target_os = "macos")]
+mod macos_delegate {
+    use block2::DynBlock;
+    use objc2::rc::Retained;
+    use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
+    use objc2::{define_class, msg_send, AnyThread};
+    use objc2_foundation::NSBundle;
+    use objc2_user_notifications::{
+        UNNotification, UNNotificationPresentationOptions, UNNotificationResponse,
+        UNUserNotificationCenter, UNUserNotificationCenterDelegate,
+    };
+    use std::sync::Once;
+
+    use super::{thread_id_from_identifier, NOTIFICATION_CALL_PREFIX};
+
+    const PRESENTATION_OPTIONS: UNNotificationPresentationOptions =
+        UNNotificationPresentationOptions::Banner
+            .union(UNNotificationPresentationOptions::List)
+            .union(UNNotificationPresentationOptions::Sound);
+
+    define_class!(
+        #[unsafe(super = NSObject)]
+        struct NotificationDelegate;
+
+        unsafe impl NSObjectProtocol for NotificationDelegate {}
+
+        unsafe impl UNUserNotificationCenterDelegate for NotificationDelegate {
+            #[unsafe(method(userNotificationCenter:willPresentNotification:withCompletionHandler:))]
+            fn will_present(
+                &self,
+                _center: &UNUserNotificationCenter,
+                _notification: &UNNotification,
+                completion_handler: &DynBlock<dyn Fn(UNNotificationPresentationOptions)>,
+            ) {
+                completion_handler.call((PRESENTATION_OPTIONS,));
+            }
+
+            #[unsafe(method(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:))]
+            fn did_receive(
+                &self,
+                _center: &UNUserNotificationCenter,
+                response: &UNNotificationResponse,
+                completion_handler: &DynBlock<dyn Fn()>,
+            ) {
+                let identifier = response.notification().request().identifier().to_string();
+                if identifier.starts_with(NOTIFICATION_CALL_PREFIX) {
+                    super::super::tray::request_show_main();
+                } else if let Some(thread_id) = thread_id_from_identifier(&identifier) {
+                    super::super::tray::request_open_thread(thread_id.to_string());
+                }
+                completion_handler.call(());
+            }
+        }
+    );
+
+    impl NotificationDelegate {
+        fn new() -> Retained<Self> {
+            unsafe { msg_send![Self::alloc(), init] }
+        }
+    }
+
+    pub fn is_bundled() -> bool {
+        NSBundle::mainBundle().bundleIdentifier().is_some()
+    }
+
+    pub fn install() {
+        static INSTALL: Once = Once::new();
+        if !is_bundled() {
+            return;
+        }
+        INSTALL.call_once(|| {
+            let delegate = NotificationDelegate::new();
+            UNUserNotificationCenter::currentNotificationCenter()
+                .setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+            std::mem::forget(delegate);
+        });
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn install_delegate() {
+    macos_delegate::install();
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn install_delegate() {}
+
+#[cfg(target_os = "macos")]
+fn show_macos_un(title: &str, body: &str, identifier: &str, with_sound: bool, immediate: bool) {
+    if !macos_delegate::is_bundled() {
+        show_legacy(title, body);
+        return;
+    }
+    macos_delegate::install();
+    use objc2::runtime::Bool;
+    use objc2_foundation::{NSError, NSString};
+    use objc2_user_notifications::{
+        UNAuthorizationOptions, UNMutableNotificationContent, UNNotificationRequest,
+        UNNotificationSound, UNTimeIntervalNotificationTrigger, UNUserNotificationCenter,
+    };
+    use std::sync::OnceLock;
+    use tracing::debug;
+
+    static AUTH_REQUESTED: OnceLock<()> = OnceLock::new();
+    let center = UNUserNotificationCenter::currentNotificationCenter();
+
+    // Xin quyền thông báo đúng một lần ở lần bắn đầu tiên để ZaNeik xuất hiện trong
+    // Settings > Notifications như mọi ứng dụng macOS bản địa khác.
+    if AUTH_REQUESTED.get().is_none() {
+        let _ = AUTH_REQUESTED.set(());
+        let handler = block2::RcBlock::new(|granted: Bool, error: *mut NSError| {
+            if granted.as_bool() {
+                debug!("[shell] macOS notification authorization granted");
+            } else if !error.is_null() {
+                debug!("[shell] macOS notification authorization denied: {error:?}");
+            }
+        });
+        center.requestAuthorizationWithOptions_completionHandler(
+            UNAuthorizationOptions::Alert
+                | UNAuthorizationOptions::Sound
+                | UNAuthorizationOptions::Badge,
+            &handler,
+        );
+    }
+
+    let content = UNMutableNotificationContent::new();
+    content.setTitle(&NSString::from_str(title));
+    content.setBody(&NSString::from_str(body));
+    if with_sound {
+        content.setSound(Some(&UNNotificationSound::defaultSound()));
+    }
+
+    // Thông báo tin nhắn giữ độ trễ 1s như trước; cuộc gọi đến bắn tức thì (trigger None).
+    let trigger = if immediate {
+        None
+    } else {
+        Some(UNTimeIntervalNotificationTrigger::triggerWithTimeInterval_repeats(1.0, false))
+    };
+    let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
+        &NSString::from_str(identifier),
+        &content,
+        trigger.as_deref().map(|v| &**v),
+    );
+    center.addNotificationRequest_withCompletionHandler(&request, None);
+}
+
+#[cfg(target_os = "macos")]
 fn show(req: &NotificationRequest) {
+    show_macos_un(
+        &req.title,
+        &req.body,
+        &notification_identifier(&req.thread_id, req.dbus_id),
+        true,
+        false,
+    );
+}
+
+#[cfg(target_os = "macos")]
+static LAST_INCOMING_CALL_NOTIF_ID: Mutex<Option<String>> = Mutex::new(None);
+
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+fn show(req: &NotificationRequest) {
+    show_legacy(&req.title, &req.body);
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+fn show_legacy(title: &str, body: &str) {
     let _ = notify_rust::Notification::new()
         .appname("ZaNeik")
-        .summary(&req.title)
-        .body(&req.body)
+        .summary(title)
+        .body(body)
         .show();
 }
 
@@ -631,7 +818,35 @@ pub fn notify_incoming_call(call_id: String, caller: String, video: bool, is_gro
             }
         });
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        let identifier = format!("{NOTIFICATION_CALL_PREFIX}{call_id}");
+        if let Ok(mut g) = LAST_INCOMING_CALL_NOTIF_ID.lock() {
+            *g = Some(identifier.clone());
+        }
+        std::thread::spawn(move || {
+            let lang = crate::i18n::current();
+            let prefix = if is_group {
+                if video {
+                    crate::i18n::t(lang, "Cuộc gọi video nhóm đến", "Incoming group video call")
+                } else {
+                    crate::i18n::t(lang, "Cuộc gọi nhóm đến", "Incoming group call")
+                }
+            } else if video {
+                crate::i18n::t(lang, "Cuộc gọi video đến", "Incoming video call")
+            } else {
+                crate::i18n::t(lang, "Cuộc gọi thoại đến", "Incoming voice call")
+            };
+            let title = format!("{prefix} · {caller}");
+            let body = crate::i18n::t(
+                lang,
+                "Mở cửa sổ cuộc gọi nổi để nghe máy hoặc từ chối.",
+                "Open the floating call window to answer or decline.",
+            );
+            show_macos_un(&title, &body, &identifier, false, true);
+        });
+    }
+    #[cfg(target_os = "windows")]
     {
         let _ = call_id;
         std::thread::spawn(move || {
@@ -654,29 +869,48 @@ pub fn notify_incoming_call(call_id: String, caller: String, video: bool, is_gro
                 "Open the floating call window to answer or decline.",
             );
             let mut n = notify_rust::Notification::new();
-            #[cfg(target_os = "windows")]
             n.app_id(WINDOWS_AUMID);
-            n.appname("ZaNeik")
-                .summary(&title)
-                .body(body);
-            #[cfg(target_os = "windows")]
-            {
-                if let Ok(handle) = n.show() {
-                    let _ = handle.wait_for_response(|resp: &notify_rust::NotificationResponse| {
-                        if matches!(
-                            resp,
-                            notify_rust::NotificationResponse::Default
-                                | notify_rust::NotificationResponse::Action(_)
-                        ) {
-                            super::tray::request_show_main();
-                        }
-                    });
+            n.appname("ZaNeik").summary(&title).body(body);
+            if let Ok(handle) = n.show() {
+                let _ = handle.wait_for_response(|resp: &notify_rust::NotificationResponse| {
+                    if matches!(
+                        resp,
+                        notify_rust::NotificationResponse::Default
+                            | notify_rust::NotificationResponse::Action(_)
+                    ) {
+                        super::tray::request_show_main();
+                    }
+                });
+            }
+        });
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = call_id;
+        std::thread::spawn(move || {
+            let lang = crate::i18n::current();
+            let prefix = if is_group {
+                if video {
+                    crate::i18n::t(lang, "Cuộc gọi video nhóm đến", "Incoming group video call")
+                } else {
+                    crate::i18n::t(lang, "Cuộc gọi nhóm đến", "Incoming group call")
                 }
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                let _ = n.show();
-            }
+            } else if video {
+                crate::i18n::t(lang, "Cuộc gọi video đến", "Incoming video call")
+            } else {
+                crate::i18n::t(lang, "Cuộc gọi thoại đến", "Incoming voice call")
+            };
+            let title = format!("{prefix} · {caller}");
+            let body = crate::i18n::t(
+                lang,
+                "Mở cửa sổ cuộc gọi nổi để nghe máy hoặc từ chối.",
+                "Open the floating call window to answer or decline.",
+            );
+            let _ = notify_rust::Notification::new()
+                .appname("ZaNeik")
+                .summary(&title)
+                .body(body)
+                .show();
         });
     }
 }
@@ -697,6 +931,24 @@ pub fn close_incoming_call_notification() {
                 .show()
                 .map(|h| h.close());
         });
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let id = LAST_INCOMING_CALL_NOTIF_ID
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        if let Some(id) = id {
+            std::thread::spawn(move || {
+                use objc2_foundation::{NSArray, NSString};
+                use objc2_user_notifications::UNUserNotificationCenter;
+                let center = UNUserNotificationCenter::currentNotificationCenter();
+                let id_ns = NSString::from_str(&id);
+                let ids = NSArray::from_slice(&[&*id_ns]);
+                center.removeDeliveredNotificationsWithIdentifiers(&ids);
+                center.removePendingNotificationRequestsWithIdentifiers(&ids);
+            });
+        }
     }
 }
 
@@ -1013,5 +1265,30 @@ mod tests {
         assert!(!should_play_incoming_sound(&c, false, &muted, 20_000));
         c.sound = false;
         assert!(!should_play_incoming_sound(&c, false, &m, 20_000));
+    }
+}
+
+#[cfg(test)]
+mod notification_identifier_tests {
+    use super::{notification_identifier, thread_id_from_identifier};
+
+    #[test]
+    fn identifier_round_trips_the_thread_id() {
+        let identifier = notification_identifier("g123", 42);
+        assert_eq!(thread_id_from_identifier(&identifier), Some("g123"));
+    }
+
+    #[test]
+    fn thread_id_may_contain_the_separator() {
+        let identifier = notification_identifier("group:77", 9);
+        assert_eq!(thread_id_from_identifier(&identifier), Some("group:77"));
+    }
+
+    #[test]
+    fn foreign_or_malformed_identifiers_are_ignored() {
+        assert_eq!(thread_id_from_identifier("other:123:4"), None);
+        assert_eq!(thread_id_from_identifier("zaneik:"), None);
+        assert_eq!(thread_id_from_identifier("zaneik::5"), None);
+        assert_eq!(thread_id_from_identifier("zaneik:call:999"), None);
     }
 }

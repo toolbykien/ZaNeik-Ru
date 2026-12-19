@@ -718,7 +718,7 @@ pub fn zaneik_logo() -> Option<Arc<RenderImage>> {
 
 const MAX_FAILED_ENTRIES: usize = 512;
 
-fn record_failed(failed: &mut HashMap<String, (std::time::Instant, u8)>, key: String) {
+fn record_failed(failed: &mut HashMap<String, (std::time::Instant, u8)>, key: String) -> u8 {
     if failed.len() >= MAX_FAILED_ENTRIES && !failed.contains_key(&key) {
         failed.retain(|_, (ts, _)| ts.elapsed().as_secs() < FAIL_BACKOFF_SECS);
         if failed.len() >= MAX_FAILED_ENTRIES {
@@ -731,8 +731,13 @@ fn record_failed(failed: &mut HashMap<String, (std::time::Instant, u8)>, key: St
             }
         }
     }
-    let retries = failed.get(&key).map(|(_, n)| *n).unwrap_or(0);
-    failed.insert(key, (std::time::Instant::now(), retries.saturating_add(1)));
+    let next_retries = failed
+        .get(&key)
+        .map(|(_, n)| *n)
+        .unwrap_or(0)
+        .saturating_add(1);
+    failed.insert(key, (std::time::Instant::now(), next_retries));
+    next_retries
 }
 
 fn pool_for(width: u32, square_crop: bool) -> Pool {
@@ -998,27 +1003,42 @@ fn request_image_inner(
             None => None,
         };
         let mut dropped = Vec::new();
-        let waiters = if let Ok(mut g) = cache().lock() {
+        let (waiters, delayed_retry_waiters) = if let Ok(mut g) = cache().lock() {
             let ws = g.inflight.remove(&key_bg).unwrap_or_default();
             if pool == Pool::LightboxHd && LIGHTBOX_GEN.load(Ordering::SeqCst) != lb_gen {
                 // Lightbox đã đóng trong khi đang giải mã: thả ngay `decoded` thay vì chèn ngược 12–48 MB vào cache.
-                Vec::new()
+                (Vec::new(), Vec::new())
             } else if let Some(img) = decoded {
                 g.failed.remove(&key_bg);
                 g.pool_mut(pool)
                     .insert(key_bg.clone(), img, next_tick(), &mut dropped);
-                ws
+                (ws, Vec::new())
             } else {
-                record_failed(&mut g.failed, key_bg.clone());
-                // Không gọi waiter khi tải/giải mã thất bại — tránh bão `AppStore::notify()` mỗi 24ms.
-                Vec::new()
+                let retries = record_failed(&mut g.failed, key_bg.clone());
+                // Với avatar lỗi thoáng qua (lần 1–2): hẹn đánh thức UI sau khi hết backoff
+                // để tự động thử tải lại, tránh avatar bị trống mãi dù mạng đã ổn định.
+                if pool == Pool::Avatar && retries <= 2 && !ws.is_empty() {
+                    (Vec::new(), ws)
+                } else {
+                    // Không gọi waiter ngay khi tải/giải mã thất bại — tránh bão `AppStore::notify()`.
+                    (Vec::new(), Vec::new())
+                }
             }
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
         enqueue_drops(dropped);
         for cb in waiters {
             cb(key_bg.clone());
+        }
+        if !delayed_retry_waiters.is_empty() {
+            let retry_key = key_bg;
+            super::spawn_bg(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(FAIL_BACKOFF_SECS + 1)).await;
+                for cb in delayed_retry_waiters {
+                    cb(retry_key.clone());
+                }
+            });
         }
     });
     None

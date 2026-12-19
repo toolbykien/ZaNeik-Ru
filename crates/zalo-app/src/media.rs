@@ -88,6 +88,10 @@ const MAX_THUMB_WIDTH: u32 = 2400;
 pub const UPLOAD_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 /// Giới hạn file gửi — TODO verify với `settings.features.sharefile` của session
 /// (hiện là giá trị bảo thủ thường gặp ở client Zalo).
+/// Prefix lỗi vượt trần dung lượng dạng cấu trúc `file_too_large:{size}:{limit}`
+/// (byte) — backend không tự dịch, facade `zaneik` dịch i18n khi hiển thị.
+pub const FILE_TOO_LARGE_PREFIX: &str = "file_too_large:";
+
 pub const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
 pub const MAX_VIDEO_BYTES: u64 = 100 * 1024 * 1024;
 pub const MAX_FILE_BYTES: u64 = 100 * 1024 * 1024;
@@ -415,7 +419,10 @@ impl AppCore {
     }
 
     pub async fn photo_raw(&self, url: &str) -> Result<Vec<u8>, String> {
-        let parsed = url::Url::parse(url).map_err(|e| e.to_string())?;
+        let mut parsed = url::Url::parse(url).map_err(|e| e.to_string())?;
+        if parsed.scheme() == "http" && photo_host_allowed(parsed.host_str().unwrap_or("")) {
+            let _ = parsed.set_scheme("https");
+        }
         if parsed.scheme() != "https" {
             return Err("chỉ tải ảnh https".into());
         }
@@ -425,20 +432,24 @@ impl AppCore {
         if parsed.path().ends_with("/default") {
             return Err("avatar mặc định trống".into());
         }
+        let fetch_url = parsed.as_str();
 
         let dir = self.account_thumbs_dir();
         let legacy_dir = self.data_dir.join("thumbs");
-        let key = cache_key(url, 0);
-        let legacy_key = legacy_cache_key(url, 0);
+        let key = cache_key(fetch_url, 0);
+        let legacy_key = legacy_cache_key(fetch_url, 0);
         let cache_path = dir.join(format!("{key}-orig.bin"));
         let legacy_acct_path = dir.join(format!("{legacy_key}-orig.bin"));
 
         // Fast-path đọc thẳng từ cache SHA-256 của tài khoản; fallback đọc khoá `DefaultHasher` cũ
-        // hoặc thư mục `thumbs/` cũ để không mất cache ảnh đã tải trước khi nâng cấp.
+        // hoặc thư mục `thumbs/` cũ. Kiểm tra magic bytes để tự loại bỏ file cache hỏng/rỗng.
         for cand in [&cache_path, &legacy_acct_path] {
             if let Ok(bytes) = tokio::fs::read(cand).await {
-                if !bytes.is_empty() {
+                if !bytes.is_empty() && is_native_image_bytes(&bytes) {
                     return Ok(bytes);
+                }
+                if !bytes.is_empty() {
+                    let _ = tokio::fs::remove_file(cand).await;
                 }
             }
         }
@@ -446,8 +457,11 @@ impl AppCore {
             for k in [&key, &legacy_key] {
                 let legacy_path = legacy_dir.join(format!("{k}-orig.bin"));
                 if let Ok(bytes) = tokio::fs::read(&legacy_path).await {
-                    if !bytes.is_empty() {
+                    if !bytes.is_empty() && is_native_image_bytes(&bytes) {
                         return Ok(bytes);
+                    }
+                    if !bytes.is_empty() {
+                        let _ = tokio::fs::remove_file(&legacy_path).await;
                     }
                 }
             }
@@ -459,7 +473,7 @@ impl AppCore {
         // Re-check sau khi lấy lock phòng trường hợp request song song vừa tải xong.
         for cand in [&cache_path, &legacy_acct_path] {
             if let Ok(bytes) = tokio::fs::read(cand).await {
-                if !bytes.is_empty() {
+                if !bytes.is_empty() && is_native_image_bytes(&bytes) {
                     return Ok(bytes);
                 }
             }
@@ -468,16 +482,45 @@ impl AppCore {
         let _ = tokio::fs::create_dir_all(&dir).await;
 
         let client = self.http_client()?;
-        let resp = client.get(url).send().await.map_err(|e| e.to_string())?;
-        if !resp.status().is_success() {
-            return Err(format!("tải ảnh: HTTP {}", resp.status()));
+        // Thử lại 1 lần sau 250ms khi gặp lỗi mạng thoáng qua, HTTP 429 hoặc 5xx từ CDN Zalo
+        // (thường xảy ra khi danh sách hội thoại tải đồng loạt nhiều avatar cùng lúc).
+        let mut last_err = String::new();
+        let mut raw_opt: Option<Vec<u8>> = None;
+        for attempt in 0..2u8 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            match client.get(fetch_url).send().await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if status.is_success() {
+                        match read_body_capped(resp, MAX_BYTES).await {
+                            Ok(b) if !b.is_empty() => {
+                                raw_opt = Some(b);
+                                break;
+                            }
+                            Ok(_) => {
+                                last_err = "ảnh rỗng hoặc quá lớn".into();
+                            }
+                            Err(e) => {
+                                last_err = format!("tải ảnh: {e}");
+                            }
+                        }
+                    } else {
+                        last_err = format!("tải ảnh: HTTP {status}");
+                        let retryable =
+                            status.is_server_error() || status.as_u16() == 429 || status.as_u16() == 408;
+                        if !retryable {
+                            break;
+                        }
+                    }
+                }
+                Err(e) => {
+                    last_err = e.to_string();
+                }
+            }
         }
-        let raw = read_body_capped(resp, MAX_BYTES)
-            .await
-            .map_err(|e| format!("tải ảnh: {e}"))?;
-        if raw.is_empty() {
-            return Err("ảnh rỗng hoặc quá lớn".into());
-        }
+        let raw = raw_opt.ok_or(last_err)?;
 
         // Nhánh siêu nhanh (99% ảnh JPEG/PNG/WebP/GIF): trả & cache nguyên byte gốc, 0 re-encode!
         let final_bytes: Vec<u8> = if is_native_image_bytes(&raw) {
@@ -1646,18 +1689,20 @@ impl AppCore {
         path: &str,
         caption: &str,
     ) -> Result<Value, String> {
-        self.send_file_with_options(thread_id, path, caption, None).await
+        self.send_file_with_options(thread_id, path, caption, None, None).await
     }
 
-    /// Gửi ảnh/tệp kèm chú thích và tuỳ chọn metadata gom cụm ảnh (`PhotoGroupMeta`).
+    /// Gửi ảnh/tệp kèm chú thích, metadata gom cụm ảnh (`PhotoGroupMeta`) và `mentionInfo`
+    /// cho caption ảnh đơn trong nhóm.
     pub async fn send_file_with_options(
         &self,
         thread_id: &str,
         path: &str,
         caption: &str,
         photo_group: Option<&PhotoGroupMeta>,
+        mentions: Option<&Value>,
     ) -> Result<Value, String> {
-        self.send_file_internal(thread_id, path, caption, photo_group, None)
+        self.send_file_internal(thread_id, path, caption, photo_group, None, mentions)
             .await
     }
 
@@ -1668,7 +1713,7 @@ impl AppCore {
         zip_path: &str,
         folder: &FolderSendMeta,
     ) -> Result<Value, String> {
-        self.send_file_internal(thread_id, zip_path, "", None, Some(folder))
+        self.send_file_internal(thread_id, zip_path, "", None, Some(folder), None)
             .await
     }
 
@@ -1679,15 +1724,13 @@ impl AppCore {
         caption: &str,
         photo_group: Option<&PhotoGroupMeta>,
         folder: Option<&FolderSendMeta>,
+        mentions: Option<&Value>,
     ) -> Result<Value, String> {
         let p = std::path::PathBuf::from(path);
         let p_plan = p.clone();
         let plan = tokio::task::spawn_blocking(move || plan_upload(&p_plan))
             .await
             .map_err(|e| format!("lập kế hoạch gửi tệp: {e}"))??;
-        if plan.kind == UploadKind::Voice {
-            return Err("file âm thanh: dùng send_voice".into());
-        }
         let parts = self.session_parts()?;
         let guard = self.session_guard_for_uid(parts.uid.clone());
         let up = self.upload_chunks(thread_id, &p, &plan, &parts).await?;
@@ -1701,6 +1744,7 @@ impl AppCore {
             caption,
             photo_group,
             folder,
+            mentions,
         )
         .await
     }
@@ -1872,6 +1916,7 @@ impl AppCore {
         caption: &str,
         photo_group: Option<&PhotoGroupMeta>,
         folder: Option<&FolderSendMeta>,
+        mentions: Option<&Value>,
     ) -> Result<Value, String> {
         let is_group = self.is_group(thread_id);
         let base = if is_group { "/api/group" } else { "/api/message" };
@@ -1918,6 +1963,10 @@ impl AppCore {
                     p["extMsgProp"] = json!(
                         json!({"groupMediaMsg": {"groupLayoutId": pg.group_layout_id}}).to_string()
                     );
+                }
+                // #169: tag trong caption ảnh đơn nhóm (`mentionInfo`).
+                if let Some(m) = mentions.filter(|_| is_group && !desc.is_empty()) {
+                    p["mentionInfo"] = json!(m.to_string());
                 }
                 if is_group {
                     p["grid"] = json!(thread_id);
@@ -3015,7 +3064,7 @@ pub fn kind_of(path: &Path) -> Result<UploadKind, String> {
     match ext.as_str() {
         "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" => Ok(UploadKind::Image),
         "mp4" | "mov" | "avi" | "mkv" | "webm" => Ok(UploadKind::Video),
-        "opus" | "ogg" | "mp3" | "m4a" | "wav" | "amr" => Ok(UploadKind::Voice),
+        // Audio đính kèm (kéo-thả/chọn tệp) đi đường File như Zalo PC (#152).
         _ => Ok(UploadKind::File),
     }
 }
@@ -3033,13 +3082,10 @@ pub fn plan_upload(path: &Path) -> Result<UploadPlan, String> {
         return Err("file rỗng".into());
     }
     let kind = kind_of(path)?;
-    if size > kind.size_limit() {
-        return Err(format!(
-            "file quá lớn ({} byte, giới hạn {} loại {})",
-            size,
-            kind.size_limit(),
-            kind.as_str()
-        ));
+    let limit = kind.size_limit();
+    if size > limit {
+        // Mã cấu trúc thuần số; facade dịch sang thông báo MB i18n (Vi/En) khi hiển thị.
+        return Err(format!("{FILE_TOO_LARGE_PREFIX}{size}:{limit}"));
     }
     use std::io::Read;
     let file = std::fs::File::open(path).map_err(|e| format!("không đọc được file: {e}"))?;
@@ -3933,7 +3979,10 @@ mod tests {
         use std::path::Path;
         assert_eq!(kind_of(Path::new("a.JPG")).unwrap(), UploadKind::Image);
         assert_eq!(kind_of(Path::new("a.mp4")).unwrap(), UploadKind::Video);
-        assert_eq!(kind_of(Path::new("a.opus")).unwrap(), UploadKind::Voice);
+        assert_eq!(kind_of(Path::new("song.mp3")).unwrap(), UploadKind::File);
+        assert_eq!(kind_of(Path::new("a.wav")).unwrap(), UploadKind::File);
+        assert_eq!(kind_of(Path::new("a.flac")).unwrap(), UploadKind::File);
+        assert_eq!(kind_of(Path::new("a.opus")).unwrap(), UploadKind::File);
         assert_eq!(kind_of(Path::new("a.pdf")).unwrap(), UploadKind::File);
         assert!(kind_of(Path::new("noext")).is_err());
     }
@@ -3975,7 +4024,18 @@ mod tests {
         let f = std::fs::File::create(&big).unwrap();
         f.set_len(MAX_IMAGE_BYTES + 1).unwrap();
         let e = plan_upload(&big).unwrap_err();
-        assert!(e.contains("quá lớn"), "unexpected: {e}");
+        assert_eq!(e, "file_too_large:10485761:10485760");
+        f.set_len(15_500_000).unwrap();
+        assert_eq!(plan_upload(&big).unwrap_err(), "file_too_large:15500000:10485760");
+        drop(f);
+        let big_mp3 = dir.join("big.mp3");
+        let f = std::fs::File::create(&big_mp3).unwrap();
+        f.set_len(MAX_FILE_BYTES + 1).unwrap();
+        assert_eq!(
+            plan_upload(&big_mp3).unwrap_err(),
+            "file_too_large:104857601:104857600"
+        );
+        drop(f);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

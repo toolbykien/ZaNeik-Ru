@@ -42,6 +42,22 @@ pub fn alias_lookup<'a>(map: &'a HashMap<String, String>, uid: &str, global: &st
         .find_map(|k| map.get(k).map(|a| a.trim()).filter(|a| !a.is_empty()))
 }
 
+/// Thành viên kèm bản sao mang alias (cùng uid) để `@alias` lẫn `@tên gốc` đều khớp mention.
+pub fn members_with_alias_names(
+    members: &[api::GroupMember],
+    aliases: &HashMap<String, String>,
+) -> Vec<api::GroupMember> {
+    let mut out = members.to_vec();
+    out.extend(members.iter().filter_map(|m| {
+        let a = alias_lookup(aliases, &m.uid, &m.global)?;
+        (a != m.name.trim()).then(|| api::GroupMember {
+            name: a.to_string(),
+            ..m.clone()
+        })
+    }));
+    out
+}
+
 pub struct AppStore {
     pub app_lock: super::app_lock::AppLock,
     // --- Đăng nhập / Phiên ---
@@ -224,6 +240,7 @@ pub struct AppStore {
     pub pending_own_reacts: Vec<(String, String, i64)>,
     pub react_detail: Option<usize>,
     pub msg_detail: Option<MsgDetailState>,
+    pub group_link_preview: Option<GroupLinkPreviewState>,
     pub flash_ts: i64,
     pub shell_settings: ShellSettings,
 
@@ -284,6 +301,8 @@ pub struct AppStore {
     pub notifs_state_loaded: bool,
     /// Các `thread_id` đang có tin chưa đọc nhắc tên mình (`@Tên` hoặc `@All`).
     pub unread_mentions: HashSet<String>,
+    /// Các `thread_id` người dùng chủ động đánh dấu "Chưa đọc" trên thiết bị này.
+    pub manual_unread_ids: HashSet<String>,
     pub saved_files: HashMap<String, String>,
     pub downloading_files: HashSet<String>,
     pub select_mode: bool,
@@ -429,7 +448,7 @@ impl AppStore {
             rich_styles_json: None,
             thread_drafts: HashMap::new(),
             typing_until: 0,
-            show_info: false,
+            show_info: settings.show_info,
             group_popup_open: false,
             group_popup_settings: false,
             group_popup_members: false,
@@ -527,6 +546,7 @@ impl AppStore {
             pending_own_reacts: Vec::new(),
             react_detail: None,
             msg_detail: None,
+            group_link_preview: None,
             flash_ts: 0,
             shell_settings: settings.clone(),
             me: api::MeProfile::default(),
@@ -580,6 +600,7 @@ impl AppStore {
             notifs_read_ids: HashSet::new(),
             notifs_state_loaded: false,
             unread_mentions: HashSet::new(),
+            manual_unread_ids: HashSet::new(),
             saved_files: HashMap::new(),
             downloading_files: HashSet::new(),
             select_mode: false,
@@ -1059,7 +1080,7 @@ impl AppStore {
         self.todos.clear();
         self.todo_draft.clear();
         self.todo_loading = false;
-        self.show_info = false;
+        self.show_info = self.shell_settings.show_info;
         self.person_card = None;
 
         self.draft.clear();
@@ -1105,6 +1126,7 @@ impl AppStore {
         self.pending_own_reacts.clear();
         self.heart_bursts.clear();
         self.msg_detail = None;
+        self.group_link_preview = None;
         self.msg_preview_modal = None;
         self.reminder_detail = None;
         self.flash_ts = 0;
@@ -1163,6 +1185,7 @@ impl AppStore {
         self.notifs_read_ids.clear();
         self.notifs_state_loaded = false;
         self.unread_mentions.clear();
+        self.manual_unread_ids.clear();
         self.hidden_msgs_cache.clear();
         self.recalled_msgs.clear();
         self.recalled_total = 0;
@@ -1510,6 +1533,18 @@ impl AppStore {
         None
     }
 
+    pub fn set_show_info(&mut self, open: bool) {
+        self.show_info = open;
+        if self.shell_settings.show_info != open {
+            self.shell_settings.show_info = open;
+            crate::app::spawn_bg(async move {
+                let _ = crate::system::window_state::update_settings(&serde_json::json!({
+                    "show_info": open,
+                }));
+            });
+        }
+    }
+
     pub fn close_popovers(&mut self) {
         self.msg_menu = None;
         self.menu_more = false;
@@ -1532,6 +1567,7 @@ impl AppStore {
         self.forward_media = None;
         self.react_detail = None;
         self.msg_detail = None;
+        self.group_link_preview = None;
         self.person_card = None;
         self.group_popup_open = false;
         self.group_popup_settings = false;
@@ -1799,7 +1835,10 @@ pub fn build_lightbox_gallery(
     fallback_item: &LightboxItem,
 ) -> (Vec<LightboxItem>, usize) {
     let mut items: Vec<LightboxItem> = Vec::new();
-    let mut seen = HashSet::<String>::new();
+    let mut seen_urls = HashSet::<String>::new();
+    let mut seen_msg_ids = HashSet::<String>::new();
+    let mut seen_cli_ids = HashSet::<String>::new();
+    let mut seen_video_thumbs = HashSet::<String>::new();
     // Lập bản đồ URL -> (msg_id, cli_id, ts) từ `messages_asc` để gắn mã tin nhắn vào cả ảnh từ gallery.
     let mut url_to_msg: HashMap<String, (String, String, i64)> = HashMap::new();
     for m in messages_asc.iter() {
@@ -1818,18 +1857,31 @@ pub fn build_lightbox_gallery(
     }
     for p in photos_desc.iter().rev() {
         if let Some(mut it) = lightbox_item_from_photo(p) {
-            if seen.insert(it.url.clone()) {
-                if it.msg_id.is_empty() && it.cli_id.is_empty() {
-                    if let Some((mid, cid, ts)) = url_to_msg
-                        .get(&it.url)
-                        .or_else(|| url_to_msg.get(&it.thumb))
-                    {
-                        it.msg_id = mid.clone();
-                        it.cli_id = cid.clone();
-                        if it.ts == 0 {
-                            it.ts = *ts;
-                        }
+            if it.msg_id.is_empty() && it.cli_id.is_empty() {
+                if let Some((mid, cid, ts)) = url_to_msg
+                    .get(&it.url)
+                    .or_else(|| url_to_msg.get(&it.thumb))
+                {
+                    it.msg_id = mid.clone();
+                    it.cli_id = cid.clone();
+                    if it.ts == 0 {
+                        it.ts = *ts;
                     }
+                }
+            }
+            let dup_video = it.video
+                && ((!it.msg_id.is_empty() && seen_msg_ids.contains(&it.msg_id))
+                    || (!it.cli_id.is_empty() && seen_cli_ids.contains(&it.cli_id))
+                    || (!it.thumb.is_empty() && seen_video_thumbs.contains(&it.thumb)));
+            if !dup_video && seen_urls.insert(it.url.clone()) {
+                if !it.msg_id.is_empty() {
+                    seen_msg_ids.insert(it.msg_id.clone());
+                }
+                if !it.cli_id.is_empty() {
+                    seen_cli_ids.insert(it.cli_id.clone());
+                }
+                if it.video && !it.thumb.is_empty() {
+                    seen_video_thumbs.insert(it.thumb.clone());
                 }
                 items.push(it);
             }
@@ -1842,26 +1894,49 @@ pub fn build_lightbox_gallery(
         if !matches!(att.kind.as_str(), "image" | "gif" | "video") {
             continue;
         }
-        let full = if !att.url.is_empty() {
+        let is_vid = att.kind == "video"
+            || is_video_media_url(&att.href)
+            || is_video_media_url(&att.url);
+        let full = if is_vid {
+            if !att.href.is_empty() && is_video_media_url(&att.href) {
+                att.href.clone()
+            } else if !att.url.is_empty() && is_video_media_url(&att.url) {
+                att.url.clone()
+            } else if !att.href.is_empty() {
+                att.href.clone()
+            } else if !att.url.is_empty() {
+                att.url.clone()
+            } else {
+                att.thumb.clone()
+            }
+        } else if !att.url.is_empty() {
             att.url.clone()
         } else if !att.href.is_empty() {
             att.href.clone()
         } else {
             att.thumb.clone()
         };
-        if full.is_empty() || !seen.insert(full.clone()) {
-            continue;
-        }
         let preview = if !att.thumb.is_empty() {
             att.thumb.clone()
         } else {
             full.clone()
         };
-        let mut it = LightboxItem::media(
-            full,
-            preview,
-            att.kind == "video" || is_video_media_url(&att.href),
-        );
+        let dup_msg = (!m.id.is_empty() && seen_msg_ids.contains(&m.id))
+            || (!m.cli_id.is_empty() && seen_cli_ids.contains(&m.cli_id))
+            || (is_vid && !preview.is_empty() && seen_video_thumbs.contains(&preview));
+        if full.is_empty() || dup_msg || !seen_urls.insert(full.clone()) {
+            continue;
+        }
+        if !m.id.is_empty() {
+            seen_msg_ids.insert(m.id.clone());
+        }
+        if !m.cli_id.is_empty() {
+            seen_cli_ids.insert(m.cli_id.clone());
+        }
+        if is_vid && !preview.is_empty() {
+            seen_video_thumbs.insert(preview.clone());
+        }
+        let mut it = LightboxItem::media(full, preview, is_vid);
         it.msg_id = m.id.clone();
         it.cli_id = m.cli_id.clone();
         it.ts = m.ts;
@@ -1870,6 +1945,7 @@ pub fn build_lightbox_gallery(
     let index = if let Some(pos) = items.iter().position(|it| {
         it.url == fallback_item.url
             || (!fallback_item.msg_id.is_empty() && it.msg_id == fallback_item.msg_id)
+            || (!fallback_item.cli_id.is_empty() && it.cli_id == fallback_item.cli_id)
             || (!fallback_item.thumb.is_empty() && it.thumb == fallback_item.thumb)
     }) {
         pos
@@ -2139,5 +2215,41 @@ mod alias_tests {
 
         let clean_en = sanitize_toast_message(raw, true, crate::i18n::Lang::En);
         assert!(clean_en.contains("No internet connection"));
+    }
+
+    #[test]
+    fn lightbox_gallery_deduplicates_video_between_photos_and_messages() {
+        let photo = api::MediaPhoto {
+            url: "https://cdn.zalo.me/thumb/cat.jpg".into(),
+            thumb: "https://cdn.zalo.me/thumb/cat.jpg".into(),
+            href: "https://cdn.zalo.me/video/cat.mp4".into(),
+            kind: "video".into(),
+            msg_id: "m100".into(),
+            cli_id: "c100".into(),
+            ts: 1_700_000_000_000,
+        };
+        let msg = api::Message {
+            id: "m100".into(),
+            cli_id: "c100".into(),
+            ts: 1_700_000_000_000,
+            attachment: Some(api::Attachment {
+                kind: "video".into(),
+                url: "https://cdn.zalo.me/thumb/cat_alt.jpg".into(),
+                href: "https://cdn.zalo.me/video/cat.mp4".into(),
+                thumb: "https://cdn.zalo.me/thumb/cat.jpg".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let fb = LightboxItem::media(
+            "https://cdn.zalo.me/video/cat.mp4".into(),
+            "https://cdn.zalo.me/thumb/cat.jpg".into(),
+            true,
+        );
+        let (items, idx) = build_lightbox_gallery(&[photo], &[msg], &fb);
+        assert_eq!(items.len(), 1, "video must not appear twice in filmstrip");
+        assert_eq!(idx, 0);
+        assert!(items[0].video);
+        assert_eq!(items[0].url, "https://cdn.zalo.me/video/cat.mp4");
     }
 }

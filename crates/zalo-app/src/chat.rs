@@ -497,6 +497,8 @@ impl AppCore {
         // Hợp nhất các hội thoại người dùng chủ động đánh dấu "Chưa đọc" trên server (`getUnreadMark`).
         if let Ok(marked) = self.get_unread_marks().await {
             for id in marked {
+                // Xoá `last_seen_ts` cục bộ để `resolve_unread` không bị `locally_read` đè về 0.
+                self.db.mark_thread_unread(&id);
                 unread.insert(id);
             }
         }
@@ -1122,7 +1124,9 @@ impl AppCore {
                     mtype,
                     &content,
                 );
-                if inserted {
+                let retimed = !matches!(mtype, "chat.delete" | "chat.undo" | "recall")
+                    && core_bg.db.adopt_server_ts(&tid_bg, mid_opt, ts);
+                if inserted || retimed {
                     touched = true;
                 }
                 if mtype != "chat.delete" && newest.as_ref().map(|n| ts > n.0).unwrap_or(true) {
@@ -2756,19 +2760,9 @@ impl AppCore {
 
     /// Danh sách công việc (Giao việc / To-Do cá nhân): `GET /api/board/personal/list` (12416).
     /// Tự động bỏ qua `board-wpa` sau khi nhận `-69` (tài khoản đã chuyển sang `task.chat.zalo.me`)
-    /// và gộp danh sách việc cục bộ + nhắc hẹn thật trong lịch sử chat.
+    /// và chỉ trả về các công việc cục bộ / To-Do thật (không trộn Nhắc hẹn hội thoại vào Giao việc).
     pub async fn todo_list(&self) -> Result<Value, String> {
-        let mut local = self.db.todo_list_local();
-        let local_ids: std::collections::HashSet<String> = local
-            .iter()
-            .filter_map(|x| x.get("id").and_then(Value::as_str).map(str::to_string))
-            .collect();
-        for rem in self.db.todo_list_from_chat_reminders() {
-            let rid = rem.get("id").and_then(Value::as_str).unwrap_or("");
-            if !rid.is_empty() && !local_ids.contains(rid) {
-                local.push(rem);
-            }
-        }
+        let local = self.db.todo_list_local();
         if self.board_migrated.load(std::sync::atomic::Ordering::Relaxed) {
             return Ok(json!({ "items": local, "migrated_to_web": true }));
         }
@@ -3777,8 +3771,7 @@ impl AppCore {
         .map_err(|e| e.to_string());
         if r.is_ok() {
             if unread {
-                self.db
-                    .set_conversation_flags(thread_id, None, None, None, Some(1));
+                self.db.mark_thread_unread(thread_id);
             } else {
                 self.db.mark_thread_read(thread_id);
             }
@@ -3904,6 +3897,32 @@ impl AppCore {
         (guard.session_gen, guard.uid)
     }
 
+    /// Mở rộng map alias sang cả hai dạng khoá uid số ↔ globalId 32 ký tự (#146):
+    /// `alias/list/v2` có thể khoá theo dạng khác với thread id số dùng ở sidebar/contacts,
+    /// khiến các lookup đơn khoá trượt và tên gợi nhớ thua tên đối phương tự đặt.
+    /// Khoá đã tồn tại không bị ghi đè.
+    pub(crate) fn expand_alias_keys(
+        map: &std::collections::HashMap<String, String>,
+        uid_to_global: &std::collections::HashMap<String, String>,
+    ) -> std::collections::HashMap<String, String> {
+        let mut out = map.clone();
+        if uid_to_global.is_empty() {
+            return out;
+        }
+        let global_to_uid: std::collections::HashMap<&str, &str> = uid_to_global
+            .iter()
+            .map(|(u, g)| (g.as_str(), u.as_str()))
+            .collect();
+        for (key, alias) in map {
+            if let Some(g) = uid_to_global.get(key) {
+                out.entry(g.clone()).or_insert_with(|| alias.clone());
+            } else if let Some(u) = global_to_uid.get(key.as_str()) {
+                out.entry(u.to_string()).or_insert_with(|| alias.clone());
+            }
+        }
+        out
+    }
+
     pub(crate) fn replace_alias_cache(&self, map: &std::collections::HashMap<String, String>) {
         let key = self.alias_cache_key();
         if let Ok(mut g) = Self::alias_cache_slot().lock() {
@@ -4027,7 +4046,10 @@ impl AppCore {
                 break;
             }
         }
-        Ok(map)
+        // Mở rộng sang cả hai dạng khoá uid/globalId để mọi lookup đơn khoá phía sau
+        // (sidebar, contacts) đều trúng bất kể server khoá alias theo dạng nào (#146).
+        let uid_to_global = self.friend_global_ids().await;
+        Ok(Self::expand_alias_keys(&map, &uid_to_global))
     }
 
     /// Đặt/xoá tên gợi nhớ cho bạn (`GET /api/alias/update` 12201 | `GET /api/alias/remove` 12202).
@@ -4062,6 +4084,19 @@ impl AppCore {
         .map_err(|e| e.to_string())?;
         check_zalo_ec(&resp, "Đặt tên gợi nhớ")?;
         self.update_alias_cache_entry(user_id, clean);
+        // Ghi cả dạng khoá còn lại (uid ↔ globalId) như khi nạp toàn bộ map (#146).
+        let uid_to_global = self.friend_global_ids().await;
+        let alt = if looks_like_global_id(user_id.trim()) {
+            uid_to_global
+                .iter()
+                .find(|(_, g)| g.as_str() == user_id.trim())
+                .map(|(u, _)| u.clone())
+        } else {
+            uid_to_global.get(user_id.trim()).cloned()
+        };
+        if let Some(alt) = alt {
+            self.update_alias_cache_entry(&alt, clean);
+        }
         self.invalidate_friends_cache();
         Ok(resp)
     }
@@ -4375,20 +4410,110 @@ impl AppCore {
         let imei = ctx.imei.clone().unwrap_or_default();
         let host = zalo_core::api::resolve_host(&self.service_map_value(), &["group_board"])
             .unwrap_or_else(|| "https://groupboard-wpa.chat.zalo.me".to_string());
-        let (path, payload) = if self.is_group(thread_id) {
+        let is_group = self.is_group(thread_id);
+        let (path, payload) = if is_group {
             (
                 "/api/board/topic/remove",
                 json!({"grid": thread_id, "topicId": reminder_id, "imei": imei}),
             )
         } else {
+            // 1-1: đúng chuẩn Zalo Web/zca-js (`uid` + `reminderId`, không kèm `imei`).
             (
                 "/api/board/oneone/remove",
                 json!({"uid": thread_id, "reminderId": reminder_id}),
             )
         };
-        zalo_core::api::pc_post(&ctx, &parts.secret, &host, path, &payload, Some(&parts.cookies))
-            .await
-            .map_err(|e| e.to_string())
+        let resp = zalo_core::api::pc_post(
+            &ctx,
+            &parts.secret,
+            &host,
+            path,
+            &payload,
+            Some(&parts.cookies),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        check_zalo_ec(&resp, "Xoá nhắc hẹn")?;
+        self.db.record_deleted_reminder(reminder_id);
+        Ok(resp)
+    }
+
+    /// Cập nhật nhắc hẹn đã có (1-1: `/api/board/oneone/update`, nhóm: `/api/board/topic/updatev2`).
+    pub async fn reminder_edit(
+        &self,
+        thread_id: &str,
+        reminder_id: &str,
+        title: &str,
+        start_ms: i64,
+        emoji: &str,
+    ) -> Result<Value, String> {
+        if thread_id.is_empty() {
+            return Err("thiếu tham số threadId".to_string());
+        }
+        if reminder_id.is_empty() {
+            return Err("thiếu tham số reminderId".to_string());
+        }
+        if title.trim().is_empty() {
+            return Err("thiếu nội dung nhắc hẹn".to_string());
+        }
+        let parts = self.session_parts()?;
+        let mut ctx: Context = parts.ctx;
+        ctx.api_type = PC_API_TYPE;
+        ctx.api_version = PC_API_VERSION;
+        let imei = ctx.imei.clone().unwrap_or_default();
+        let start = if start_ms > 0 { start_ms } else { now_millis() };
+        let emo = if emoji.is_empty() { "⏰" } else { emoji };
+        let host = zalo_core::api::resolve_host(&self.service_map_value(), &["group_board"])
+            .unwrap_or_else(|| "https://groupboard-wpa.chat.zalo.me".to_string());
+        let (path, payload) = if self.is_group(thread_id) {
+            (
+                "/api/board/topic/updatev2",
+                json!({
+                    "grid": thread_id,
+                    "type": 0,
+                    "color": -16777216,
+                    "emoji": emo,
+                    "startTime": start,
+                    "duration": -1,
+                    "params": serde_json::to_string(&json!({"title": title.trim()})).unwrap_or_default(),
+                    "topicId": reminder_id,
+                    "repeat": 0,
+                    "imei": imei,
+                    "pinAct": 2,
+                }),
+            )
+        } else {
+            (
+                "/api/board/oneone/update",
+                json!({
+                    "objectData": serde_json::to_string(&json!({
+                        "toUid": thread_id,
+                        "type": 0,
+                        "color": -16777216,
+                        "emoji": emo,
+                        "startTime": start,
+                        "duration": -1,
+                        "params": { "title": title.trim() },
+                        "needPin": false,
+                        "reminderId": reminder_id,
+                        "repeat": 0,
+                    }))
+                    .unwrap_or_default(),
+                }),
+            )
+        };
+        let resp = zalo_core::api::pc_post(
+            &ctx,
+            &parts.secret,
+            &host,
+            path,
+            &payload,
+            Some(&parts.cookies),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        check_zalo_ec(&resp, "Sửa nhắc hẹn")?;
+        Ok(resp)
     }
 
     /// Dò endpoint (dev only, gate `ZALO_SIDECAR_DEBUG=1` ở dispatch):
@@ -6678,6 +6803,64 @@ impl AppCore {
             .unwrap_or("")
             .to_string();
         Ok(link)
+    }
+
+    /// Xem trước thông tin nhóm từ link mời công khai (`GET /api/group/link/ginfo`):
+    /// tên/mô tả/avatar/số thành viên theo link `zalo.me/g/...` (#122).
+    pub async fn group_link_info(&self, link: &str) -> Result<Value, String> {
+        let link = link.trim();
+        if link.is_empty() {
+            return Err("Thiếu link nhóm".into());
+        }
+        let parts = self.session_parts()?;
+        let mut ctx: Context = parts.ctx;
+        ctx.api_type = PC_API_TYPE;
+        ctx.api_version = PC_API_VERSION;
+        let host = zalo_core::api::resolve_host(&self.service_map_value(), &["group"])
+            .unwrap_or_else(|| "https://tt-group-wpa.chat.zalo.me".to_string());
+        let raw = zalo_core::api::pc_get_with_cookies(
+            &ctx,
+            &parts.secret,
+            &host,
+            "/api/group/link/ginfo",
+            &json!({
+                "link": link,
+                "avatar_size": 120,
+                "member_avatar_size": 120,
+                "mpage": 1,
+            }),
+            Some(&parts.cookies),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        check_zalo_ec(&raw, "Xem thông tin nhóm từ link")?;
+        Ok(raw.get("data").cloned().unwrap_or(raw))
+    }
+
+    /// Tham gia nhóm qua link mời (`GET /api/group/link/join`, #122).
+    /// Trả nguyên response để tầng UI dịch `error_code`
+    /// (240 = nhóm bật phê duyệt thành viên, 178 = đã là thành viên).
+    pub async fn join_group_by_link(&self, link: &str) -> Result<Value, String> {
+        let link = link.trim();
+        if link.is_empty() {
+            return Err("Thiếu link nhóm".into());
+        }
+        let parts = self.session_parts()?;
+        let mut ctx: Context = parts.ctx;
+        ctx.api_type = PC_API_TYPE;
+        ctx.api_version = PC_API_VERSION;
+        let host = zalo_core::api::resolve_host(&self.service_map_value(), &["group"])
+            .unwrap_or_else(|| "https://tt-group-wpa.chat.zalo.me".to_string());
+        zalo_core::api::pc_get_with_cookies(
+            &ctx,
+            &parts.secret,
+            &host,
+            "/api/group/link/join",
+            &json!({ "link": link, "clientLang": "vi" }),
+            Some(&parts.cookies),
+        )
+        .await
+        .map_err(|e| e.to_string())
     }
 
     /// Cập nhật cài đặt nhóm (`GET /api/group/setting/update`, và `/api/group/link/{new|disable}`
@@ -9442,6 +9625,8 @@ fn ingest_preload_messages_blocking(
                 &msg_type,
                 &content,
             );
+            let _retimed = !matches!(msg_type.as_str(), "chat.delete" | "chat.undo" | "recall")
+                && core.db.adopt_server_ts(&thread, mid_opt, ts);
             let already_recalled =
                 !inserted && is_message_recalled_in_db(&core.db, &thread, mid_opt, cid_opt);
             if already_recalled {
@@ -9802,7 +9987,16 @@ pub(crate) async fn enrich_missing_user_names(core: &AppCore, out: &mut [Value])
             || name.starts_with("Người dùng ")
             || name.starts_with("Nhóm ")
             || looks_like_global_id(&id);
-        if !is_fallback {
+        // Thiếu avatar ở hội thoại OA (preload không trả avatar) cũng cần nạp hồ sơ
+        // để lấy ảnh đại diện, dù tên đã đúng. Chỉ áp cho OA để không quét nạp hồ sơ
+        // cho mọi hội thoại thiếu avatar mỗi lần tải danh sách.
+        let avatar_empty = t.get("oa").and_then(Value::as_bool) == Some(true)
+            && t.get("avatar")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .is_empty();
+        if !is_fallback && !avatar_empty {
             continue;
         }
         if !need_uids.iter().any(|x| x == &id) {
@@ -9845,6 +10039,11 @@ pub(crate) async fn enrich_missing_user_names(core: &AppCore, out: &mut [Value])
                 .is_empty()
         {
             t["avatar"] = json!(avatar);
+            // Ghi bền avatar mới lấy được để lần mở sau (đường instant từ DB) cũng hiện ảnh.
+            let fid = t.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+            if !fid.is_empty() {
+                core.db.remember_conversation(&fid, "", avatar, "");
+            }
         }
         if p.get("oa").and_then(Value::as_bool).unwrap_or(false) {
             t["oa"] = json!(true);
@@ -10316,6 +10515,35 @@ fn extract_html_title_tag(html: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expand_alias_keys_adds_both_id_formats_without_overwriting() {
+        use std::collections::HashMap;
+        let global = "ABCDEFGHIJKLMNOPQRSTUVWXYZ123456"; // 32 ký tự, dạng globalId
+        assert!(looks_like_global_id(global));
+        let uid_to_global: HashMap<String, String> =
+            HashMap::from([("111".into(), global.into()), ("222".into(), "G".repeat(32))]);
+        let by_global: HashMap<String, String> = HashMap::from([(global.into(), "Sếp".into())]);
+        let expanded = AppCore::expand_alias_keys(&by_global, &uid_to_global);
+        assert_eq!(expanded.get(global).map(String::as_str), Some("Sếp"));
+        assert_eq!(expanded.get("111").map(String::as_str), Some("Sếp"));
+        let by_uid: HashMap<String, String> = HashMap::from([("222".into(), "Bạn thân".into())]);
+        let expanded = AppCore::expand_alias_keys(&by_uid, &uid_to_global);
+        assert_eq!(expanded.get("222").map(String::as_str), Some("Bạn thân"));
+        assert_eq!(
+            expanded.get(&"G".repeat(32)).map(String::as_str),
+            Some("Bạn thân")
+        );
+        let both: HashMap<String, String> =
+            HashMap::from([("111".into(), "A".into()), (global.into(), "B".into())]);
+        let expanded = AppCore::expand_alias_keys(&both, &uid_to_global);
+        assert_eq!(expanded.get("111").map(String::as_str), Some("A"));
+        assert_eq!(expanded.get(global).map(String::as_str), Some("B"));
+        assert_eq!(
+            AppCore::expand_alias_keys(&by_uid, &HashMap::new()),
+            by_uid
+        );
+    }
 
     #[test]
     fn send_payload_without_quote_matches_legacy_shape() {

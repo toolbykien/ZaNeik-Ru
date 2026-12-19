@@ -146,8 +146,17 @@ pub fn start_periodic_refresh(store: Entity<AppStore>, cx: &mut App) {
 }
 
 /// Kiểm tra nhanh kết nối Internet ở luồng nền Tokio (không chặn luồng UI):
-/// ưu tiên cổng HTTPS `chat.zalo.me:443`, dự phòng `1.1.1.1:443` nếu DNS Zalo phản hồi chậm.
+/// - Nếu máy tính đang cấu hình proxy hệ thống / biến môi trường: kiểm tra đường hầm qua proxy tới `chat.zalo.me:443`.
+/// - Nếu vào mạng trực tiếp: ưu tiên cổng HTTPS `chat.zalo.me:443`, dự phòng `1.1.1.1:443`.
 async fn probe_internet_reachable() -> bool {
+    if zalo_core::proxy::resolve_proxy_for_url("https://chat.zalo.me").is_some() {
+        return tokio::time::timeout(
+            Duration::from_millis(2800),
+            zalo_core::proxy::connect_tcp_via_proxy("chat.zalo.me", 443, "https://chat.zalo.me"),
+        )
+        .await
+        .is_ok_and(|r| r.is_ok());
+    }
     if tokio::time::timeout(
         Duration::from_millis(2200),
         tokio::net::TcpStream::connect(("chat.zalo.me", 443)),
@@ -764,17 +773,21 @@ pub fn handle_event(store: &Entity<AppStore>, ev: &str, payload: Value, cx: &mut
             let gtid = gid.clone();
             cx.spawn(async move |cx: &mut AsyncApp| {
                 let gtid_bg = gtid.clone();
-                let (info_res, hist_res) = spawn_bg(async move {
+                let (info_res, hist_res, rems_res) = spawn_bg(async move {
                     let g = api::group_info(&gtid_bg).await;
-                    let hist = if is_active_now {
-                        api::sync_history_remote(&gtid_bg).await.ok().flatten()
+                    let (hist, rems) = if is_active_now {
+                        let (h, r) = tokio::join!(
+                            api::sync_history_remote(&gtid_bg),
+                            api::reminders(&gtid_bg),
+                        );
+                        (h.ok().flatten(), Some(r))
                     } else {
-                        None
+                        (None, None)
                     };
-                    (g, hist)
+                    (g, hist, rems)
                 })
                 .await
-                .unwrap_or_else(|_| (api::GroupInfo::default(), None));
+                .unwrap_or_else(|_| (api::GroupInfo::default(), None, None));
                 let mut g = info_res;
                 let has_info = !(g.id.is_empty() && g.members.is_empty() && g.total == 0 && g.name.is_empty());
                 store_g.update(cx, |s, cx| {
@@ -804,6 +817,16 @@ pub fn handle_event(store: &Entity<AppStore>, ev: &str, payload: Value, cx: &mut
                         s.cache_group_info(gtid.clone(), g.clone());
                         if s.active.as_deref() == Some(gtid.as_str()) {
                             s.set_group_info(g);
+                        }
+                    }
+                    if s.active.as_deref() == Some(gtid.as_str()) {
+                        if let Some(rems) = rems_res {
+                            if let Some(det) = s.reminder_detail.as_ref() {
+                                if !det.id.is_empty() && !rems.iter().any(|r| r.id == det.id) {
+                                    s.reminder_detail = None;
+                                }
+                            }
+                            s.reminders = rems;
                         }
                     }
                     if s.active.as_deref() == Some(gtid.as_str())
@@ -1921,6 +1944,16 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
 
             let is_sys_msg = crate::ui::rows::is_system(&m);
             let is_local_group_event_msg = m.kind == "group.event";
+            let is_reminder_msg = {
+                let kl = m.kind.to_ascii_lowercase();
+                let rl = m.raw.to_ascii_lowercase();
+                let tl = m.text.to_lowercase();
+                kl.contains("reminder")
+                    || rl.contains("reminder")
+                    || rl.contains("board_type")
+                    || tl.contains("nhắc hẹn")
+                    || tl.contains("reminder")
+            };
             if active {
                 store.update(cx, |s, cx| {
                     let is_call_msg = m.kind == "chat.recommended"
@@ -1959,6 +1992,10 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                     });
 
                     if let Some(idx) = dup_idx {
+                        // Echo tin của mình mang giờ máy chủ: thay giờ tạm theo đồng hồ máy.
+                        if m.mine && !m.pending && !m.id.is_empty() && m.ts > 0 {
+                            s.messages[idx].ts = m.ts;
+                        }
                         merge_duplicate_message(&mut s.messages[idx], m);
                         dedupe_messages(&mut s.messages);
                         s.messages.sort_by_key(|x| x.ts);
@@ -2125,6 +2162,41 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                 }
             }
 
+            // Khi có tin nhắn/sự kiện liên quan tới Nhắc hẹn (tạo/sửa/xoá từ điện thoại hoặc thiết bị khác),
+            // đồng bộ lại danh sách nhắc hẹn và tab Thông báo ngay lập tức.
+            if is_reminder_msg {
+                let sess_gen = store.read(cx).session_gen;
+                let store_r = store.clone();
+                let rtid = tid.clone();
+                cx.spawn(async move |cx: &mut AsyncApp| {
+                    let rtid_bg = rtid.clone();
+                    let Ok(rems) = spawn_bg(async move { api::reminders(&rtid_bg).await }).await
+                    else {
+                        return;
+                    };
+                    let valid = store_r.update(cx, |s, cx| {
+                        if !s.logged_in || s.session_gen != sess_gen {
+                            return false;
+                        }
+                        if s.active.as_deref() == Some(rtid.as_str()) {
+                            if let Some(det) = s.reminder_detail.as_ref() {
+                                if !det.id.is_empty() && !rems.iter().any(|r| r.id == det.id) {
+                                    s.reminder_detail = None;
+                                }
+                            }
+                            s.reminders = rems;
+                            cx.notify();
+                        }
+                        true
+                    });
+                    if valid {
+                        let st_n = store_r.clone();
+                        cx.update(|cx| crate::app::social_actions::load_notifications_now(st_n, cx));
+                    }
+                })
+                .detach();
+            }
+
             // Khi có tin nhắn hệ thống/sự kiện nhóm (vd đổi tên nhóm, đổi ảnh nhóm, bật/tắt khoá gửi tin nhắn),
             // tự động đồng bộ lại `group_info` ở nền cho cả nhóm đang mở lẫn nhóm ở sidebar để cập nhật tức thì.
             // Bỏ qua `m.kind == "group.event"` vì `dispatch_group_event` đã phát `"group-changed"` kèm ngay sau.
@@ -2199,9 +2271,46 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                 }
             }
         }
+        "retime" => {
+            let mid = payload.get("msgId").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let cid = payload
+                .get("cliMsgId")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            let ts = payload.get("ts").and_then(|x| x.as_i64()).unwrap_or(0);
+            if ts > 0 && (!mid.is_empty() || !cid.is_empty()) {
+                store.update(cx, |s, cx| {
+                    if s.active.as_deref() != Some(tid.as_str()) {
+                        return;
+                    }
+                    let Some(idx) = s.messages.iter().position(|x| {
+                        (!mid.is_empty() && x.id == mid) || (!cid.is_empty() && x.cli_id == cid)
+                    }) else {
+                        return;
+                    };
+                    let old = std::mem::replace(&mut s.messages[idx].ts, ts);
+                    if old == ts {
+                        return;
+                    }
+                    s.messages.sort_by_key(|m| m.ts);
+                    s.bump_messages_rev();
+                    if let Some(t) = s.threads.iter_mut().find(|t| t.id == tid && t.last_ts == old) {
+                        t.last_ts = ts;
+                    }
+                    if !s.has_newer {
+                        api::update_thread_msg_cache(&tid, &s.messages);
+                    } else {
+                        api::invalidate_thread_msg_cache(&tid);
+                    }
+                    cx.notify();
+                });
+            }
+        }
         "clear_unread" => {
             store.update(cx, |s, cx| {
                 let mut changed = s.unread_mentions.remove(&tid);
+                s.manual_unread_ids.remove(&tid);
                 for th in s.threads.iter_mut() {
                     if th.id == tid && th.unread > 0 {
                         th.unread = 0;
@@ -2427,6 +2536,11 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                         s.hovered_msg_idx = None;
                         s.msg_menu = None;
                         s.react_for = None;
+                        if let Some(cur) = s.lightbox.as_ref().and_then(|lb| lb.current()) {
+                            if gone.contains(&cur.msg_id) || gone.contains(&cur.cli_id) {
+                                s.lightbox = None;
+                            }
+                        }
                         s.bump_messages_rev();
                         if !s.has_newer {
                             let tail_start = s

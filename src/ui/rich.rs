@@ -1054,7 +1054,7 @@ fn render_rich_block(
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
                         st.update(cx, |s, cx| {
-                            s.show_info = true;
+                            s.set_show_info(true);
                             s.info_tab = 2;
                             cx.notify();
                         });

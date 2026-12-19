@@ -114,6 +114,7 @@ pub struct LightboxView {
     pan_y: f64,
     pan_drag: Option<(f64, f64, f64, f64)>,
     down_on_media: bool,
+    video_down_pos: Option<(f64, f64)>,
     backdrop_down_pos: Option<(f64, f64)>,
     last_slide_key: String,
     was_open: bool,
@@ -145,6 +146,7 @@ impl LightboxView {
                 this.pan_y = 0.0;
                 this.pan_drag = None;
                 this.down_on_media = false;
+                this.video_down_pos = None;
                 this.backdrop_down_pos = None;
                 this.last_slide_key.clear();
                 this.cached_matched_msg_idx = None;
@@ -166,6 +168,7 @@ impl LightboxView {
             pan_y: 0.0,
             pan_drag: None,
             down_on_media: false,
+            video_down_pos: None,
             backdrop_down_pos: None,
             last_slide_key: String::new(),
             was_open: false,
@@ -624,6 +627,7 @@ impl Render for LightboxView {
             self.pan_x = 0.0;
             self.pan_y = 0.0;
             self.pan_drag = None;
+            self.video_down_pos = None;
             if item.video {
                 self.start_video_for_url(item.url.clone(), cx);
             } else {
@@ -655,9 +659,18 @@ impl Render for LightboxView {
         } else {
             20.0_f32
         };
-        let stage_w = if vid_fs { vw } else { (vw - 128.0).max(1.0) };
+        let video_ctrl_h = if is_video { 54.0_f32 } else { 0.0_f32 };
+        let stage_w = if vid_fs {
+            vw
+        } else if is_video {
+            (vw - if multi { 96.0 } else { 24.0 }).max(1.0)
+        } else {
+            (vw - 128.0).max(1.0)
+        };
         let stage_h = if vid_fs {
-            vh
+            (vh - video_ctrl_h).max(1.0)
+        } else if is_video {
+            (vh - top_bar_h - strip_h - video_ctrl_h - 8.0).max(1.0)
         } else {
             (vh - top_bar_h - strip_h - 24.0).max(1.0)
         };
@@ -669,7 +682,7 @@ impl Render for LightboxView {
             .gap(px(6.0))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
 
-        if !is_video {
+        {
             let view_zo = cx.entity().clone();
             tools = tools.child(lb_tool_btn(
                 "lb-zoom-out",
@@ -722,7 +735,9 @@ impl Render for LightboxView {
                     view_zi.update(cx, |this, cx| this.zoom_by(BUTTON_FACTOR, cx));
                 },
             ));
+        }
 
+        if !is_video {
             let view_rot = cx.entity().clone();
             tools = tools.child(lb_tool_btn(
                 "lb-rotate",
@@ -864,21 +879,17 @@ impl Render for LightboxView {
             .child(tools);
 
         // --- Sân khấu chính (Ảnh hoặc Trình phát Video trực tiếp đa nền tảng) ---
-        let stage_inner: AnyElement = if is_video {
+        let (stage_inner, video_ctrl_bar): (AnyElement, Option<AnyElement>) = if is_video {
             let snap = self.video_player.snapshot();
             let poster_img = if snap.frame.is_none() && !thumb.is_empty() {
                 request_lb_image(&self.store, &thumb, 960, 0, cx)
             } else {
                 None
             };
-            let avail_w = (vw - if vid_fs { 16.0 } else { 88.0 }).max(1.0);
-            let avail_h = if vid_fs {
-                (vh - 68.0).max(1.0)
-            } else {
-                (vh - top_bar_h - strip_h - 76.0).max(1.0)
-            };
+            let avail_w = stage_w;
+            let avail_h = stage_h;
             // Tính khung hình vừa khít tỷ lệ thật của video để phóng to tối đa theo màn xem
-            // (cả video ngang 16:9 lẫn video dọc 9:16), không bó hẹp 1080×680 như trước.
+            // (cả video ngang 16:9 lẫn video dọc 9:16), thanh điều khiển gắn sát dải ảnh nhỏ bên dưới.
             let (vid_w, vid_h) = if snap.width > 0 && snap.height > 0 {
                 let fw = snap.width as f32;
                 let fh = snap.height as f32;
@@ -890,6 +901,8 @@ impl Render for LightboxView {
             } else {
                 (avail_w, avail_h)
             };
+            let fit_w = (vid_w * zoom_val as f32).max(1.0);
+            let fit_h = (vid_h * zoom_val as f32).max(1.0);
             let progress = if snap.duration > 0.0 {
                 (snap.position / snap.duration).clamp(0.0, 1.0) as f32
             } else {
@@ -909,27 +922,47 @@ impl Render for LightboxView {
             let total_dur = snap.duration;
 
             let display_frame = snap.frame.or(poster_img);
-            let vid_radius = if vid_fs { 0.0 } else { 12.0 };
+            let vid_radius = if vid_fs || zoom_val > 1.01 { 0.0 } else { 12.0 };
             let mut canvas = div()
                 .id("lb-video-canvas")
                 .relative()
-                .w(px(vid_w))
-                .h(px(vid_h))
+                .w(px(fit_w))
+                .h(px(fit_h))
                 .rounded(px(vid_radius))
                 .overflow_hidden()
                 .bg(hex(0x06090f))
                 .border_1()
-                .border_color(hexa(0xffffff, if vid_fs { 0.0 } else { 0.14 }))
+                .border_color(hexa(0xffffff, if vid_fs || zoom_val > 1.01 { 0.0 } else { 0.14 }))
                 .flex()
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(move |_, _, cx| {
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, ev: &MouseDownEvent, _, _| {
+                        this.down_on_media = true;
+                        this.video_down_pos = Some((
+                            logical(ev.position.x) as f64,
+                            logical(ev.position.y) as f64,
+                        ));
+                    }),
+                )
+                .on_click(move |ev, _, cx| {
                     cx.stop_propagation();
+                    let click_x = logical(ev.position().x) as f64;
+                    let click_y = logical(ev.position().y) as f64;
+                    let clicks = ev.click_count();
                     view_toggle.update(cx, |this, cx| {
-                        this.video_player.toggle_play();
-                        cx.notify();
+                        let dragged = this.video_down_pos.take().is_some_and(|(x0, y0)| {
+                            (click_x - x0).hypot(click_y - y0) > 5.0
+                        });
+                        if dragged {
+                            return;
+                        }
+                        if clicks <= 2 {
+                            this.video_player.toggle_play();
+                            cx.notify();
+                        }
                     });
                 });
 
@@ -1363,18 +1396,44 @@ impl Render for LightboxView {
                         .child(icon(IconKind::ExternalLink, 14.0, hex(0xeef3fb))),
                 );
 
-            div()
+            let video_stage = div()
                 .id("lb-video-stage")
+                .relative()
+                .w(px(stage_w))
+                .h(px(stage_h))
+                .overflow_hidden()
                 .flex()
-                .flex_col()
                 .items_center()
                 .justify_center()
-                .gap(px(10.0))
+                .child(
+                    div()
+                        .id("lb-video-box")
+                        .relative()
+                        .left(px(pan_x as f32))
+                        .top(px(pan_y as f32))
+                        .w(px(fit_w))
+                        .h(px(fit_h))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(canvas),
+                )
+                .into_any_element();
+
+            let docked_ctrl = div()
+                .id("lb-video-ctrl-dock")
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .pt(px(4.0))
+                .pb(px(if multi && !vid_fs { 2.0 } else { 10.0 }))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(|_, _, cx| cx.stop_propagation())
-                .child(canvas)
                 .child(ctrl_bar)
-                .into_any_element()
+                .into_any_element();
+
+            (video_stage, Some(docked_ctrl))
         } else {
             // Tải bản gốc 100% độ phân giải (`width = 0` → bucket `#orig`, KHÔNG downscale).
             // Trong lúc bản gốc đang giải mã (~20-80ms), hiện tức thì bản preview từ RAM cache
@@ -1403,7 +1462,7 @@ impl Render for LightboxView {
                     });
                 (preview, !orig_failed)
             };
-            if let Some(arc_img) = display_img {
+            let photo_el = if let Some(arc_img) = display_img {
                 let sz = arc_img.size(0);
                 let nat_w = (sz.width.0 as f32).max(1.0);
                 let nat_h = (sz.height.0 as f32).max(1.0);
@@ -1488,7 +1547,8 @@ impl Render for LightboxView {
                             .child(t(lang, "Đang tải ảnh…", "Loading photo…")),
                     )
                     .into_any_element()
-            }
+            };
+            (photo_el, None)
         };
 
         // Container sân khấu hỗ trợ cuộn chuột zoom, double-click zoom 2x, kéo pan và chuột phải mở menu giản lược.
@@ -1548,9 +1608,6 @@ impl Render for LightboxView {
                 });
             })
             .on_scroll(cx.listener(move |this, ev: &ScrollEvent, _window, cx| {
-                if is_video {
-                    return;
-                }
                 cx.stop_propagation();
                 let dy = match ev.delta {
                     ScrollDelta::Lines(p) => p.y as f64,
@@ -1578,9 +1635,6 @@ impl Render for LightboxView {
                     } else {
                         None
                     };
-                    if is_video {
-                        return;
-                    }
                     if ev.click_count >= 2 {
                         this.backdrop_down_pos = None;
                         if this.zoom > 1.05 {
@@ -1904,7 +1958,8 @@ impl Render for LightboxView {
                 }
             }))
             .when(!vid_fs, |el| el.child(top_bar))
-            .child(stage_wrap);
+            .child(stage_wrap)
+            .when_some(video_ctrl_bar, |el, bar| el.child(bar));
 
         if multi && !vid_fs {
             let (win_start, win_end) = filmstrip_window(total, index, FILMSTRIP_WINDOW);

@@ -537,6 +537,7 @@ fn main() {
     // Tránh thư viện notification hỏi macOS tìm ứng dụng không tồn tại "use_default".
     #[cfg(target_os = "macos")]
     let _ = notify_rust::set_application("io.zaneik.ZaNeik");
+    system::notification::install_delegate();
     system::SystemManager::install(api::events_tx());
 
     let boot_win = system::startup_window_plan();

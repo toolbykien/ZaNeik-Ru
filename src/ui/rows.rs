@@ -524,6 +524,54 @@ pub fn build_rows(messages: &[Message], is_group: bool) -> Vec<Row> {
     let poll_keep: std::collections::HashSet<usize> =
         latest_poll.values().map(|(_, i)| *i).collect();
 
+    // Nhắc hẹn: khi tạo rồi chỉnh sửa, chỉ giữ tin MỚI NHẤT của mỗi nhắc hẹn làm thẻ lớn;
+    // các thẻ nhắc hẹn cũ hơn hoặc nhắc hẹn đã bị xoá sẽ thu gọn thành dòng cập nhật (`system: true`).
+    let mut latest_rem: std::collections::HashMap<String, (i64, usize)> =
+        std::collections::HashMap::new();
+    let mut rem_info_by_idx: std::collections::HashMap<usize, (Option<String>, Option<String>, i64)> =
+        std::collections::HashMap::new();
+    let mut deleted_rem_ts: std::collections::HashMap<String, i64> =
+        std::collections::HashMap::new();
+    for (idx, m) in messages.iter().enumerate() {
+        if let Some((id_k, title_k)) = crate::ui::bubbles::reminder_dedup_keys(m) {
+            if let Some(primary) = id_k.clone().or_else(|| title_k.clone()) {
+                let e = latest_rem.entry(primary).or_insert((m.ts, idx));
+                if m.ts >= e.0 {
+                    *e = (m.ts, idx);
+                }
+                rem_info_by_idx.insert(idx, (id_k, title_k, m.ts));
+            }
+        } else if let Some((del_id_k, del_title_k)) = crate::ui::bubbles::reminder_deleted_keys(m) {
+            if let Some(k) = del_id_k {
+                let e = deleted_rem_ts.entry(k).or_insert(m.ts);
+                if m.ts > *e {
+                    *e = m.ts;
+                }
+            }
+            if let Some(k) = del_title_k {
+                let e = deleted_rem_ts.entry(k).or_insert(m.ts);
+                if m.ts > *e {
+                    *e = m.ts;
+                }
+            }
+        }
+    }
+    let rem_latest_keep: std::collections::HashSet<usize> = latest_rem
+        .values()
+        .filter_map(|(_, i)| {
+            let (id_k, title_k, card_ts) = rem_info_by_idx.get(i)?;
+            let was_deleted = id_k
+                .as_ref()
+                .and_then(|k| deleted_rem_ts.get(k))
+                .is_some_and(|&del_ts| del_ts >= *card_ts)
+                || title_k
+                    .as_ref()
+                    .and_then(|k| deleted_rem_ts.get(k))
+                    .is_some_and(|&del_ts| del_ts >= *card_ts);
+            (!was_deleted).then_some(*i)
+        })
+        .collect();
+
     // Key ngày cố định theo tin đầu (như reference `day:${threadId}`): nhãn
     // có thể đổi khi nạp tin cũ nhưng hàng divider không bị remount.
     out.push(Row::Day { ts: messages[0].ts });
@@ -541,6 +589,24 @@ pub fn build_rows(messages: &[Message], is_group: bool) -> Vec<Row> {
             }
         }
         let mine = m.mine;
+
+        if rem_info_by_idx.contains_key(&i) {
+            let is_latest_rem = rem_latest_keep.contains(&i);
+            push_dividers(&mut out, messages, i, i, prev_end_ts);
+            out.push(Row::Msg {
+                idx: i,
+                run: vec![i],
+                mine: false,
+                system: !is_latest_rem,
+                show_avatar: false,
+                show_sender: false,
+                first_of_group: true,
+                last_of_group: true,
+            });
+            prev_end_ts = m.ts;
+            i += 1;
+            continue;
+        }
 
         if is_system_in(m, is_group) {
             push_dividers(&mut out, messages, i, i, prev_end_ts);
@@ -1213,5 +1279,32 @@ mod tests {
             detect_group_system_kind(&recalled, true, crate::i18n::Lang::Vi),
             None
         );
+    }
+
+    #[test]
+    fn deleted_reminder_collapses_old_banner_into_system_line() {
+        let mut r1 = msg(1_700_000_001_000, false, "Kiên", "Kiên đã sửa nhắc hẹn TEST thành 22:48");
+        r1.raw = r#"{"params":"{\"reminderId\":\"rem-1\"}"}"#.into();
+
+        let mut r2 = msg(1_700_000_002_000, false, "Kiên", "Kiên đã sửa nhắc hẹn LIVE thành 23:00");
+        r2.raw = r#"{"params":"{\"reminderId\":\"rem-2\"}"}"#.into();
+
+        let mut del1 = msg(1_700_000_003_000, false, "Kiên", "Kiên xóa nhắc hẹn TEST. Tạo mới");
+        del1.kind = "chat.webcontent".into();
+
+        let rows = build_rows(&[r1, r2, del1], false);
+        let msg_rows: Vec<(usize, bool)> = rows
+            .iter()
+            .filter_map(|r| match r {
+                Row::Msg { idx, system, .. } => Some((*idx, *system)),
+                _ => None,
+            })
+            .collect();
+        // Nhắc hẹn 1 đã bị xoá → banner cũ thu gọn thành dòng thông báo (system=true).
+        assert_eq!(msg_rows[0], (0, true));
+        // Nhắc hẹn 2 vẫn đang sống → giữ nguyên banner lớn (system=false).
+        assert_eq!(msg_rows[1], (1, false));
+        // Tin báo xoá → dòng thông báo hệ thống (system=true).
+        assert_eq!(msg_rows[2], (2, true));
     }
 }

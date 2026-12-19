@@ -63,6 +63,76 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (y, m as u32, d as u32)
 }
 
+/// Nghịch đảo của `civil_from_days`: quy đổi `(năm, tháng, ngày)` sang số ngày từ 1970-01-01.
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = m as u64;
+    let d = d as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+fn days_in_month(y: i64, m: u32) -> u32 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Định dạng mốc UTC ms thành `("DD/MM/YYYY", "HH:MM")` theo giờ địa phương (UTC+7).
+fn format_local_date_time(ts_ms: i64) -> (String, String) {
+    let secs = ts_ms / 1000 + 7 * 3600;
+    let days = secs.div_euclid(86_400);
+    let day_secs = secs.rem_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    let hh = day_secs / 3600;
+    let mm = (day_secs % 3600) / 60;
+    (format!("{d:02}/{m:02}/{y:04}"), format!("{hh:02}:{mm:02}"))
+}
+
+/// Phân tích chuỗi ngày (`DD/MM/YYYY`, `DD-MM-YYYY` hoặc `YYYY-MM-DD`) và giờ (`HH:MM`)
+/// theo giờ địa phương (UTC+7) về mốc UTC ms.
+fn parse_local_date_time(date_s: &str, time_s: &str) -> Option<i64> {
+    let ds = date_s.trim();
+    let ts = time_s.trim();
+    let (d, m, y) = if let Some((a, rest)) = ds.split_once('/').or_else(|| ds.split_once('-')) {
+        let (b, c) = rest.split_once('/').or_else(|| rest.split_once('-'))?;
+        let n1 = a.trim().parse::<i64>().ok()?;
+        let n2 = b.trim().parse::<u32>().ok()?;
+        let n3 = c.trim().parse::<i64>().ok()?;
+        if a.trim().len() == 4 {
+            (n3 as u32, n2, n1)
+        } else {
+            (n1 as u32, n2, n3)
+        }
+    } else {
+        return None;
+    };
+    if !(1970..=2100).contains(&y) || !(1..=12).contains(&m) || d == 0 || d > days_in_month(y, m) {
+        return None;
+    }
+    let (hh_s, mm_s) = ts.split_once(':')?;
+    let hh = hh_s.trim().parse::<i64>().ok()?;
+    let mm = mm_s.trim().parse::<i64>().ok()?;
+    if !(0..=23).contains(&hh) || !(0..=59).contains(&mm) {
+        return None;
+    }
+    let days = days_from_civil(y, m, d);
+    let local_secs = days * 86_400 + hh * 3600 + mm * 60;
+    Some((local_secs - 7 * 3600) * 1000)
+}
+
 fn render_check_box(checked: bool, pal: Palette) -> AnyElement {
     div()
         .size(px(18.0))
@@ -149,6 +219,8 @@ pub struct GlobalModalsView {
     hide_last_tid: String,
     // ReminderDetailModal
     rem_edit_input: Entity<InputState>,
+    rem_edit_date_input: Entity<InputState>,
+    rem_edit_time_input: Entity<InputState>,
     rem_editing: bool,
     rem_delay_mins: i64,
     rem_last_id: String,
@@ -234,6 +306,9 @@ impl GlobalModalsView {
             InputState::new(window, cx)
                 .placeholder(t(lang, "Nội dung nhắc hẹn…", "Reminder content…"))
         });
+        let rem_edit_date_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("DD/MM/YYYY"));
+        let rem_edit_time_input = cx.new(|cx| InputState::new(window, cx).placeholder("HH:MM"));
         let label_name_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(t(
                 lang,
@@ -522,6 +597,8 @@ impl GlobalModalsView {
             hide_pin_err: String::new(),
             hide_last_tid: String::new(),
             rem_edit_input,
+            rem_edit_date_input,
+            rem_edit_time_input,
             rem_editing: false,
             rem_delay_mins: 60,
             rem_last_id: String::new(),
@@ -2779,6 +2856,203 @@ impl GlobalModalsView {
     }
 
     // -----------------------------------------------------------------------
+    // Xem trước nhóm từ link mời `zalo.me/g/...` (#122)
+    // -----------------------------------------------------------------------
+    fn render_group_link_preview_modal(
+        &self,
+        st: crate::app::types::GroupLinkPreviewState,
+        lang: Lang,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let st_close = self.store.clone();
+        let st_close2 = self.store.clone();
+        let st_backdrop = self.store.clone();
+        let st_join = self.store.clone();
+        let st_copy = self.store.clone();
+        let link_copy = st.link.clone();
+        let can_join = st.info.is_some() && !st.loading && !st.joining;
+
+        let body: AnyElement = if st.loading && st.info.is_none() {
+            div()
+                .text_size(px(13.0))
+                .text_color(pal.text2)
+                .child(t(lang, "Đang tải thông tin nhóm…", "Loading group info…"))
+                .into_any_element()
+        } else if let Some(info) = &st.info {
+            let members = if lang.is_en() {
+                format!("{} members", info.total_member)
+            } else {
+                format!("{} thành viên", info.total_member)
+            };
+            let avatar_src = if !info.full_avatar.trim().is_empty() {
+                info.full_avatar.clone()
+            } else {
+                info.avatar.clone()
+            };
+            let mut col = div()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.0))
+                        .child(render_avatar(
+                            &self.store,
+                            &avatar_src,
+                            &info.name,
+                            56.0,
+                            false,
+                            pal,
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0))
+                                .child(
+                                    div()
+                                        .text_size(px(15.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.text)
+                                        .truncate()
+                                        .child(info.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(pal.muted)
+                                        .child(members),
+                                ),
+                        ),
+                );
+            if !info.desc.trim().is_empty() {
+                col = col.child(
+                    div()
+                        .text_size(px(13.0))
+                        .text_color(pal.text2)
+                        .child(info.desc.clone()),
+                );
+            }
+            col.into_any_element()
+        } else {
+            div()
+                .text_size(px(13.0))
+                .text_color(pal.danger)
+                .child(t(
+                    lang,
+                    "Không tải được thông tin nhóm. Link có thể đã hết hạn hoặc bị tắt.",
+                    "Couldn't load group info. The link may have expired or been disabled.",
+                ))
+                .into_any_element()
+        };
+
+        let card = div()
+            .w(px(420.0))
+            .rounded(px(14.0))
+            .bg(pal.glass)
+            .border_1()
+            .border_color(pal.border_strong)
+            .shadow_lg()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(modal_header(
+                t(lang, "Tham gia nhóm", "Join group"),
+                pal,
+                move |_, cx| {
+                    st_close.update(cx, |s, cx| {
+                        s.group_link_preview = None;
+                        cx.notify();
+                    });
+                },
+            ))
+            .child(
+                div()
+                    .p(px(16.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.0))
+                    .child(body)
+                    .child(
+                        div()
+                            .pt(px(10.0))
+                            .border_t_1()
+                            .border_color(pal.border)
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(action_btn(
+                                "group-link-copy",
+                                t(lang, "Sao chép link", "Copy link"),
+                                false,
+                                false,
+                                pal,
+                                move |_, cx| {
+                                    let copied = crate::app::copy_to_clipboard(&link_copy);
+                                    let msg = t(
+                                        lang,
+                                        if copied { "Đã sao chép link" } else { "Không sao chép được link" },
+                                        if copied { "Link copied" } else { "Couldn't copy link" },
+                                    )
+                                    .to_string();
+                                    st_copy.update(cx, |s, cx| {
+                                        s.show_toast(msg, !copied, cx);
+                                    });
+                                },
+                            ))
+                            .child(action_btn(
+                                "group-link-close",
+                                t(lang, "Đóng", "Close"),
+                                false,
+                                false,
+                                pal,
+                                move |_, cx| {
+                                    st_close2.update(cx, |s, cx| {
+                                        s.group_link_preview = None;
+                                        cx.notify();
+                                    });
+                                },
+                            ))
+                            .child(action_btn(
+                                "group-link-join",
+                                if st.joining {
+                                    t(lang, "Đang tham gia…", "Joining…")
+                                } else {
+                                    t(lang, "Tham gia nhóm", "Join group")
+                                },
+                                true,
+                                false,
+                                pal,
+                                move |_, cx| {
+                                    if can_join {
+                                        crate::app::social_actions::join_group_link_now(st_join.clone(), cx);
+                                    }
+                                },
+                            )),
+                    ),
+            );
+
+        modal_backdrop(
+            "group-link-backdrop",
+            pal,
+            move |_, cx| {
+                st_backdrop.update(cx, |s, cx| {
+                    s.group_link_preview = None;
+                    cx.notify();
+                });
+            },
+            card,
+        )
+    }
+
+    // -----------------------------------------------------------------------
     // 6. AddToGroupModal
     // -----------------------------------------------------------------------
     fn render_add_to_group_modal(
@@ -3369,16 +3643,20 @@ impl GlobalModalsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let key = format!("{}:{}", rem.id, rem.title);
+        let key = format!("{}:{}:{}", rem.id, rem.title, rem.due_ts);
+        let ts_ms = if rem.due_ts > 0 { rem.due_ts } else { now_ms() };
         if self.rem_last_id != key {
             self.rem_last_id = key;
             self.rem_editing = false;
             self.rem_delay_mins = 60;
+            let (d_str, t_str) = format_local_date_time(ts_ms);
             self.rem_edit_input
                 .update(cx, |inp, cx| inp.set_value(rem.title.clone(), window, cx));
+            self.rem_edit_date_input
+                .update(cx, |inp, cx| inp.set_value(d_str, window, cx));
+            self.rem_edit_time_input
+                .update(cx, |inp, cx| inp.set_value(t_str, window, cx));
         }
-
-        let ts_ms = if rem.due_ts > 0 { rem.due_ts } else { now_ms() };
         let secs = ts_ms / 1000 + 7 * 3600;
         let days = secs.div_euclid(86_400);
         let dow = (days + 4).rem_euclid(7);
@@ -3492,15 +3770,54 @@ impl GlobalModalsView {
                         .text_size(px(11.0))
                         .text_color(if on { pal.accent_fg } else { pal.text2 })
                         .cursor_pointer()
-                        .on_click(move |_, _, cx| {
+                        .on_click(move |_, window, cx| {
                             view_m.update(cx, |this, cx| {
                                 this.rem_delay_mins = mins;
+                                let (d_str, t_str) =
+                                    format_local_date_time(now_ms() + mins * 60_000);
+                                this.rem_edit_date_input
+                                    .update(cx, |inp, cx| inp.set_value(d_str, window, cx));
+                                this.rem_edit_time_input
+                                    .update(cx, |inp, cx| inp.set_value(t_str, window, cx));
                                 cx.notify();
                             });
                         })
                         .child(t(lang, vi_l, en_l)),
                 );
             }
+            let date_time_row = div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(pal.muted)
+                                .child(t(lang, "Ngày (DD/MM/YYYY)", "Date (DD/MM/YYYY)")),
+                        )
+                        .child(Input::new(&self.rem_edit_date_input)),
+                )
+                .child(
+                    div()
+                        .w(px(108.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(pal.muted)
+                                .child(t(lang, "Giờ (HH:MM)", "Time (HH:MM)")),
+                        )
+                        .child(Input::new(&self.rem_edit_time_input)),
+                );
             div()
                 .flex_1()
                 .min_w(px(0.0))
@@ -3508,6 +3825,7 @@ impl GlobalModalsView {
                 .flex_col()
                 .gap(px(8.0))
                 .child(Input::new(&self.rem_edit_input))
+                .child(date_time_row)
                 .child(chips)
                 .into_any_element()
         } else {
@@ -3651,6 +3969,7 @@ impl GlobalModalsView {
                                         },
                                     ))
                                     .child(if is_editing {
+                                        let rid_save = rem.id.clone();
                                         action_btn(
                                             "rem-save-btn",
                                             t(lang, "Lưu", "Save"),
@@ -3665,21 +3984,96 @@ impl GlobalModalsView {
                                                         .value()
                                                         .trim()
                                                         .to_string();
-                                                    if !txt.is_empty() {
-                                                        let mins = this.rem_delay_mins;
-                                                        this.store.update(cx, |s, _| {
-                                                            s.reminder_title = txt;
-                                                            s.reminder_delay_mins = mins;
+                                                    if txt.is_empty() {
+                                                        return;
+                                                    }
+                                                    let d_val = this
+                                                        .rem_edit_date_input
+                                                        .read(cx)
+                                                        .value()
+                                                        .to_string();
+                                                    let t_val = this
+                                                        .rem_edit_time_input
+                                                        .read(cx)
+                                                        .value()
+                                                        .to_string();
+                                                    let Some(start_ms) =
+                                                        parse_local_date_time(&d_val, &t_val)
+                                                    else {
+                                                        this.store.update(cx, |s, cx| {
+                                                            let l = s.lang();
+                                                            s.show_toast(
+                                                                t(
+                                                                    l,
+                                                                    "Ngày giờ không hợp lệ (dùng DD/MM/YYYY và HH:MM)",
+                                                                    "Invalid date/time (use DD/MM/YYYY and HH:MM)",
+                                                                ),
+                                                                true,
+                                                                cx,
+                                                            );
                                                         });
-                                                        social_actions::reminder_now(
+                                                        return;
+                                                    };
+                                                    let now = now_ms();
+                                                    const ONE_YEAR_MS: i64 = 365 * 86_400_000;
+                                                    if start_ms <= now {
+                                                        this.store.update(cx, |s, cx| {
+                                                            let l = s.lang();
+                                                            s.show_toast(
+                                                                t(
+                                                                    l,
+                                                                    "Không thể đặt thời gian nhắc hẹn trong quá khứ",
+                                                                    "Reminder time cannot be in the past",
+                                                                ),
+                                                                true,
+                                                                cx,
+                                                            );
+                                                        });
+                                                        return;
+                                                    }
+                                                    if start_ms > now + ONE_YEAR_MS {
+                                                        this.store.update(cx, |s, cx| {
+                                                            let l = s.lang();
+                                                            s.show_toast(
+                                                                t(
+                                                                    l,
+                                                                    "Thời gian nhắc hẹn không được xa quá 1 năm",
+                                                                    "Reminder time cannot be more than 1 year ahead",
+                                                                ),
+                                                                true,
+                                                                cx,
+                                                            );
+                                                        });
+                                                        return;
+                                                    }
+                                                    if !rid_save.trim().is_empty() {
+                                                        social_actions::reminder_edit_now(
                                                             this.store.clone(),
+                                                            rid_save.clone(),
+                                                            txt,
+                                                            start_ms,
                                                             cx,
                                                         );
+                                                    } else {
                                                         this.store.update(cx, |s, cx| {
-                                                            s.reminder_detail = None;
-                                                            cx.notify();
+                                                            let l = s.lang();
+                                                            s.show_toast(
+                                                                t(
+                                                                    l,
+                                                                    "Không tìm thấy mã nhắc hẹn để cập nhật",
+                                                                    "Reminder ID not found to update",
+                                                                ),
+                                                                true,
+                                                                cx,
+                                                            );
                                                         });
+                                                        return;
                                                     }
+                                                    this.rem_editing = false;
+                                                    this.store.update(cx, |s, cx| {
+                                                        s.reminder_detail = None;
+                                                        cx.notify();
+                                                    });
                                                 });
                                             },
                                         )
@@ -4701,6 +5095,7 @@ impl Render for GlobalModalsView {
             logout_confirm,
             logout_wipe,
             label_manager_open,
+            group_link_preview,
         ) = {
             let s = self.store.read(cx);
             let fwd = if let Some(b) = s.forward_batch.as_ref().filter(|v| !v.is_empty()) {
@@ -4728,6 +5123,7 @@ impl Render for GlobalModalsView {
                 s.logout_confirm,
                 s.logout_wipe,
                 s.label_manager_open,
+                s.group_link_preview.clone(),
             )
         };
 
@@ -4850,6 +5246,9 @@ impl Render for GlobalModalsView {
         }
         if let Some((tid, act, name)) = confirm_thread_act {
             layers.push(self.render_confirm_thread_modal(tid, act, name, lang, pal));
+        }
+        if let Some(glp) = group_link_preview {
+            layers.push(self.render_group_link_preview_modal(glp, lang, pal, cx));
         }
         if let Some(uid) = add_to_group_for {
             layers.push(self.render_add_to_group_modal(uid, lang, pal, window, cx));

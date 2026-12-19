@@ -353,7 +353,7 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
                     && chat_actions::resolve_cloud_id(s)
                         .is_some_and(|c| s.active.as_deref() == Some(c.as_str()));
                 s.chat_menu = false;
-                s.show_info = false;
+                s.show_info = s.shell_settings.show_info;
                 s.rail_tab = 0;
                 let mut open_first = None;
                 if on_cloud {
@@ -401,7 +401,6 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         move |_, cx| {
             st1.update(cx, |s, cx| {
                 s.chat_menu = false;
-                s.show_info = false;
                 s.rail_tab = 1;
                 cx.notify();
             });
@@ -426,7 +425,6 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         move |_, cx| {
             st2.update(cx, |s, cx| {
                 s.chat_menu = false;
-                s.show_info = false;
                 s.rail_tab = 2;
                 cx.notify();
             });
@@ -450,7 +448,6 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         move |_, cx| {
             st4.update(cx, |s, cx| {
                 s.chat_menu = false;
-                s.show_info = false;
                 s.rail_tab = 4;
                 cx.notify();
             });
@@ -475,7 +472,7 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
             Some(cid) => {
                 st_cloud.update(cx, |s, cx| {
                     s.chat_menu = false;
-                    s.show_info = false;
+                    s.show_info = s.shell_settings.show_info;
                     s.rail_tab = 0;
                     cx.notify();
                 });

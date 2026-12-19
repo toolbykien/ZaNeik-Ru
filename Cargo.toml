@@ -10,7 +10,7 @@ exclude = [
 
 [package]
 name = "zaneik"
-version = "2.4.3"
+version = "2.4.4"
 edition = "2021"
 description = "ZaNeik - native desktop client for Zalo"
 license = "GPL-3.0-only"
@@ -25,7 +25,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.22"
-reqwest = { version = "0.12", default-features = false, features = ["default-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["default-tls", "system-proxy", "socks"] }
 ring = "0.17"
 sha2 = "0.10"
 semver = "1"
@@ -54,8 +54,9 @@ ksni = { version = "0.3", default-features = false, features = ["tokio"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["NSString", "NSError"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSString", "NSError", "NSBundle"] }
 objc2-local-authentication = { version = "0.3.2", default-features = false, features = ["std", "LAContext", "block2"] }
+objc2-user-notifications = { version = "0.3.2", default-features = false, features = ["std", "UNUserNotificationCenter", "UNNotification", "UNNotificationResponse", "UNNotificationContent", "UNNotificationRequest", "UNNotificationSound", "UNNotificationTrigger", "block2"] }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", features = ["font-kit"] }
 rfd = "0.17"
 notify-rust = "4.19.0"

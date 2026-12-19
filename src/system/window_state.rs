@@ -169,7 +169,14 @@ pub struct ShellSettings {
     pub sidebar_collapsed: bool,
     /// Bố cục "Đảo nổi" (Floating Islands kiểu Arc Browser / Raycast).
     pub floating_islands: bool,
+    /// Ghi nhớ trạng thái đóng/mở gần nhất của cột Thông tin hội thoại bên phải.
+    pub show_info: bool,
+    /// Ghim hàng "Tin nhắn từ người lạ" ngay dưới các hội thoại ghim thường (#97).
+    pub strangers_pinned: bool,
 }
+
+/// Khoá JSON của cờ ghim nhóm Tin nhắn từ người lạ trong `shell-settings.json`.
+pub const PIN_STRANGERS: &str = "strangers_pinned";
 
 /// Trạng thái định dạng văn bản giàu `Aa` được lưu bền vững trong `shell-settings.json`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -236,6 +243,8 @@ impl Default for ShellSettings {
             sidebar_droplet_y_ratio: 0.46,
             sidebar_collapsed: false,
             floating_islands: true,
+            show_info: false,
+            strangers_pinned: false,
         }
     }
 }
@@ -288,7 +297,9 @@ impl ShellSettings {
                 | "account_display_seen"
                 | "sidebar_collapsed"
                 | "sidebar_bubble_timer_bar"
-                | "floating_islands" => {
+                | "floating_islands"
+                | "show_info"
+                | PIN_STRANGERS => {
                     let Some(b) = v.as_bool() else { continue };
                     match k.as_str() {
                         "send_on_enter" => out.send_on_enter = b,
@@ -309,6 +320,8 @@ impl ShellSettings {
                         "sidebar_collapsed" => out.sidebar_collapsed = b,
                         "sidebar_bubble_timer_bar" => out.sidebar_bubble_timer_bar = b,
                         "floating_islands" => out.floating_islands = b,
+                        "show_info" => out.show_info = b,
+                        PIN_STRANGERS => out.strangers_pinned = b,
                         _ => out.quick_reply_enabled = b,
                     }
                 }
@@ -1171,11 +1184,15 @@ mod tests {
             sidebar_droplet_y_ratio: 0.46,
             sidebar_collapsed: true,
             floating_islands: true,
+            show_info: true,
+            strangers_pinned: true,
         };
         let json = serde_json::to_string(&s).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         let obj = v.as_object().unwrap();
-        assert_eq!(obj.len(), 38);
+        assert_eq!(obj.len(), 40);
+        assert_eq!(v["show_info"], true);
+        assert_eq!(v[PIN_STRANGERS], true);
         assert_eq!(v["sidebar_bubble_timer_bar"], false);
         assert_eq!(v["primary_color"], "#eab308");
         assert_eq!(v["sidebar_reveal_mode"], "hover");
