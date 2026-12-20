@@ -17,7 +17,9 @@ pub mod video_player;
 
 use std::future::Future;
 use std::path::Path;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::AtomicI64;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::Ordering;
 use std::sync::{Mutex, OnceLock};
 
 pub use store::AppStore;
@@ -26,6 +28,7 @@ pub use types::*;
 static TOKIO_RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 static DISPLAY_INFO: OnceLock<Mutex<DisplayInfo>> = OnceLock::new();
 static LAST_MALLOC_TRIM_SECS: AtomicI64 = AtomicI64::new(0);
+
 
 /// Tokio multi-thread runtime dùng chung cho mọi lệnh `api::*` / HTTP / SQLite / Call.
 pub fn tokio_rt() -> &'static tokio::runtime::Runtime {
@@ -220,7 +223,7 @@ fn copy_text_via_clip_tool(text: &str) -> bool {
 /// Trên Linux ưu tiên `wl-copy --type image/png` (Wayland) / `xclip -t image/png` (X11) vì giữ
 /// quyền sở hữu clipboard ngay cả sau khi trả về; fallback `arboard` giữ kết nối sống trong process.
 pub fn copy_image_to_clipboard(
-    png_bytes: &[u8],
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] png_bytes: &[u8],
     width: usize,
     height: usize,
     rgba: Vec<u8>,

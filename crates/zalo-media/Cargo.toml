@@ -9,4 +9,6 @@ license = "GPL-3.0-only"
 opus = "0.4"
 cpal = "0.18"
 thiserror = "2"
+
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -534,8 +534,8 @@ mod platform {
 
     use super::{
         BADGE_DIRTY, EVENT_TX, MENU_DIRTY, ORDERING, TRAY_ALIVE, badge_label, bake_badge,
-        base_icon_rgba, menu_event_is_echo, note_installed, rgba_to_premultiplied_bgra,
-        tray_icon_rgba, unread_total, window_title,
+        menu_event_is_echo, note_installed, rgba_to_premultiplied_bgra, tray_icon_rgba,
+        unread_total, window_title,
     };
     use crate::i18n::{Lang, t};
     use crate::system::{EventTx, window_state};

@@ -2761,6 +2761,7 @@ pub(crate) fn create_private_temp_dir(prefix: &str) -> Result<PathBuf, String> {
         getrandom::fill(&mut rnd).map_err(|e| format!("CSPRNG lỗi: {e}"))?;
         let suffix: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
         let dir = base.join(format!("{prefix}-{suffix}"));
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
