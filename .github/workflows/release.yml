@@ -4,9 +4,9 @@ on:
   # Tạm tắt trigger theo tag để tránh tự build lại khi bấm Publish Draft Release trên GitHub.
   # Bỏ comment 3 dòng dưới nếu sau này muốn tự động build khi `git push origin v*`:
 
-  push:
-     tags:
-       - 'v*'
+  # push:
+  #   tags:
+  #     - 'v*'
   workflow_dispatch:
     inputs:
       build_linux_deb_appimage:
@@ -29,8 +29,12 @@ on:
         description: 'Build macOS Intel (x64) [10x quota]'
         type: boolean
         default: true
+      create_draft_release:
+        description: 'Create Draft Release (auto-uses v{version} from Cargo.toml if tag is empty)'
+        type: boolean
+        default: true
       draft_release_tag:
-        description: 'Optional tag (e.g. v1.0.1-rc1) to create a Draft Release from manual run'
+        description: 'Optional tag override (e.g. v2.4.4-rc1). Leave empty to auto-use v{version} from Cargo.toml'
         type: string
         default: ''
 
@@ -495,13 +499,32 @@ jobs:
     name: Publish GitHub Release + latest.json
     if: >-
       always() &&
-      (startsWith(github.ref, 'refs/tags/v') || inputs.draft_release_tag != '') &&
+      (startsWith(github.ref, 'refs/tags/v') || inputs.create_draft_release || inputs.draft_release_tag != '') &&
       !contains(needs.*.result, 'failure') &&
       !contains(needs.*.result, 'cancelled')
     needs: [linux-deb-appimage, linux-rpm, windows, macos-arm64, macos-x64]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Resolve release tag
+        id: meta
+        env:
+          DRAFT_TAG: ${{ inputs.draft_release_tag }}
+        run: |
+          if [ -n "$DRAFT_TAG" ]; then
+            TAG="$DRAFT_TAG"
+            IS_DRAFT="true"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            IS_DRAFT="false"
+          else
+            VER=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+            TAG="v${VER}"
+            IS_DRAFT="true"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "draft=${IS_DRAFT}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag: ${TAG} (draft=${IS_DRAFT})"
       - name: Download built platform artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -514,13 +537,8 @@ jobs:
       - name: Generate latest.json & SHA256SUMS.txt
         env:
           UPDATER_SIGNING_KEY: ${{ secrets.UPDATER_SIGNING_KEY }}
-          DRAFT_TAG: ${{ inputs.draft_release_tag }}
+          TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          if [ -n "$DRAFT_TAG" ]; then
-            TAG="$DRAFT_TAG"
-          else
-            TAG="${GITHUB_REF_NAME}"
-          fi
           python3 scripts/generate-latest-json.py \
             --version "${TAG}" \
             --repo "${GITHUB_REPOSITORY}" \
@@ -528,7 +546,7 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
-          tag_name: ${{ inputs.draft_release_tag != '' && inputs.draft_release_tag || github.ref_name }}
-          draft: ${{ inputs.draft_release_tag != '' }}
+          tag_name: ${{ steps.meta.outputs.tag }}
+          draft: ${{ steps.meta.outputs.draft == 'true' }}
           generate_release_notes: true
           files: release-assets/*
