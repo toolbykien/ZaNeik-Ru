@@ -3,9 +3,10 @@ name: Cross-Platform Release
 on:
   # Tạm tắt trigger theo tag để tránh tự build lại khi bấm Publish Draft Release trên GitHub.
   # Bỏ comment 3 dòng dưới nếu sau này muốn tự động build khi `git push origin v*`:
-  # push:
-  #   tags:
-  #     - 'v*'
+
+  push:
+     tags:
+       - 'v*'
   workflow_dispatch:
     inputs:
       build_linux_deb_appimage:
@@ -15,7 +16,7 @@ on:
       build_linux_rpm:
         description: 'Build Linux Fedora (.rpm) [1x quota]'
         type: boolean
-        default: false
+        default: true
       build_windows:
         description: 'Build Windows x64 (Setup.exe + Portable .zip) [2x quota]'
         type: boolean
@@ -23,11 +24,11 @@ on:
       build_macos_arm64:
         description: 'Build macOS Apple Silicon (arm64) [10x quota]'
         type: boolean
-        default: false
+        default: true
       build_macos_x64:
         description: 'Build macOS Intel (x64) [10x quota]'
         type: boolean
-        default: false
+        default: true
       draft_release_tag:
         description: 'Optional tag (e.g. v1.0.1-rc1) to create a Draft Release from manual run'
         type: string
