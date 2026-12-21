@@ -90,10 +90,75 @@ fn dbg(line: &str) {
     }
 }
 
+/// Tối ưu socket UDP cho cuộc gọi VoIP/Video trên Windows:
+/// - Tắt `SIO_UDP_CONNRESET` để ICMP Port Unreachable từ ứng viên P2P không làm lỗi `recv_from` (`WSAECONNRESET`).
+/// - Tăng `SO_RCVBUF` / `SO_SNDBUF` lên 2 MB để không rớt gói khi có cụm keyframe H.264 lớn.
+#[cfg(target_os = "windows")]
+fn tune_udp_socket(sock: &UdpSocket) {
+    use std::os::windows::io::AsRawSocket;
+
+    const SOL_SOCKET: i32 = 0xffff;
+    const SO_SNDBUF: i32 = 0x1001;
+    const SO_RCVBUF: i32 = 0x1002;
+    const SIO_UDP_CONNRESET: u32 = 0x9800_000c;
+
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn setsockopt(s: usize, level: i32, optname: i32, optval: *const u8, optlen: i32) -> i32;
+        fn WSAIoctl(
+            s: usize,
+            dw_io_control_code: u32,
+            lpv_in_buffer: *mut u8,
+            cb_in_buffer: u32,
+            lpv_out_buffer: *mut u8,
+            cb_out_buffer: u32,
+            lpcb_bytes_returned: *mut u32,
+            lp_overlapped: *mut core::ffi::c_void,
+            lp_completion_routine: *mut core::ffi::c_void,
+        ) -> i32;
+    }
+
+    let raw = sock.as_raw_socket() as usize;
+    let buf_sz: i32 = 2 * 1024 * 1024;
+    let mut disable_reset: u32 = 0;
+    let mut returned: u32 = 0;
+    unsafe {
+        let _ = setsockopt(
+            raw,
+            SOL_SOCKET,
+            SO_RCVBUF,
+            (&buf_sz as *const i32).cast(),
+            size_of::<i32>() as i32,
+        );
+        let _ = setsockopt(
+            raw,
+            SOL_SOCKET,
+            SO_SNDBUF,
+            (&buf_sz as *const i32).cast(),
+            size_of::<i32>() as i32,
+        );
+        let _ = WSAIoctl(
+            raw,
+            SIO_UDP_CONNRESET,
+            (&mut disable_reset as *mut u32).cast(),
+            size_of::<u32>() as u32,
+            core::ptr::null_mut(),
+            0,
+            &mut returned,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+        );
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn tune_udp_socket(_sock: &UdpSocket) {}
+
 impl RelayClient {
     pub fn bind() -> io::Result<Self> {
         let sock = UdpSocket::bind("0.0.0.0:0")?;
         sock.set_read_timeout(Some(Duration::from_millis(200)))?;
+        tune_udp_socket(&sock);
         Ok(Self {
             sock,
             stream_id: None,
@@ -1017,7 +1082,23 @@ impl RelayClient {
 
     /// Nhận 1 packet: media relay (1 byte prefix), media P2P (9 byte) hoặc control/RTCP.
     pub fn recv_media<'a>(&self, buf: &'a mut [u8]) -> io::Result<Option<&'a [u8]>> {
-        let (n, from) = self.sock.recv_from(buf)?;
+        let (n, from) = match self.sock.recv_from(buf) {
+            Ok(v) => v,
+            // Trên Windows/Linux, ICMP port-unreachable từ ứng viên P2P không thông có thể
+            // khiến `recv_from` trả `ConnectionReset`/`ConnectionRefused` ở lần đọc kế tiếp.
+            // Bỏ qua lỗi tạm thời này để không làm gián đoạn luồng nhận media đang chạy.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionRefused
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
         let pkt = &buf[..n];
         self.note_source(from, pkt);
         if n > 9 && pkt[0] == 0x7f && pkt[1] == 0x00 {

@@ -2458,34 +2458,49 @@ async fn run_callee(
                 mode: 2,
                 byte18: 0x0c,
             };
-            match relay.handshake(&[caller_relay], &primary, Duration::from_millis(2500)) {
+            match relay.handshake(&[caller_relay], &primary, Duration::from_millis(2200)) {
                 Ok(h) => {
                     log(&core_log, format!("callee handshake ok stream={:02x?} server={:?}", h.stream_id, relay.server()));
                     Ok(h)
                 }
                 Err(e) => {
-                    log(&core_log, format!("callee handshake chính FAIL {e}; thử hoán vị"));
-                    let variants = [
-                        (peer_short, own_short, 2u8),
-                        (own_short, peer_short, 1u8),
-                        (peer_short, own_short, 1u8),
-                    ];
-                    let inits: Vec<InitParams<'_>> = variants
-                        .iter()
-                        .map(|(ssrc, caller, mode)| InitParams {
-                            ssrc: *ssrc,
-                            call_id: call_id as u32,
-                            caller: *caller,
-                            session: &sess_bg,
-                            mode: *mode,
-                            byte18: 0x0b,
-                        })
-                        .collect();
-                    let mut alt = relay.handshake_multi(&[caller_relay], &inits, Duration::from_millis(1800));
-                    if alt.is_err() && addrs_bg.len() > 1 {
-                        alt = relay.handshake_multi(&addrs_bg, &inits, Duration::from_millis(2500));
+                    // Nếu relay đầu tiên không phản hồi, thử `primary` (byte18=0x0c) trên toàn bộ
+                    // danh sách relay dự phòng trước khi thử các biến thể hoán vị `0x0b`.
+                    let backup_primary = if addrs_bg.len() > 1 {
+                        relay.handshake(&addrs_bg[1..], &primary, Duration::from_millis(2000))
+                    } else {
+                        Err(e)
+                    };
+                    match backup_primary {
+                        Ok(h) => {
+                            log(&core_log, format!("callee backup relay handshake ok stream={:02x?} server={:?}", h.stream_id, relay.server()));
+                            Ok(h)
+                        }
+                        Err(e_bk) => {
+                            log(&core_log, format!("callee handshake chính FAIL {e_bk}; thử hoán vị"));
+                            let variants = [
+                                (peer_short, own_short, 2u8),
+                                (own_short, peer_short, 1u8),
+                                (peer_short, own_short, 1u8),
+                            ];
+                            let inits: Vec<InitParams<'_>> = variants
+                                .iter()
+                                .map(|(ssrc, caller, mode)| InitParams {
+                                    ssrc: *ssrc,
+                                    call_id: call_id as u32,
+                                    caller: *caller,
+                                    session: &sess_bg,
+                                    mode: *mode,
+                                    byte18: 0x0b,
+                                })
+                                .collect();
+                            let mut alt = relay.handshake_multi(&[caller_relay], &inits, Duration::from_millis(1800));
+                            if alt.is_err() && addrs_bg.len() > 1 {
+                                alt = relay.handshake_multi(&addrs_bg, &inits, Duration::from_millis(2500));
+                            }
+                            alt.map_err(|e2| e2.to_string())
+                        }
                     }
-                    alt.map_err(|e2| e2.to_string())
                 }
             }
         } else {
@@ -2753,6 +2768,8 @@ async fn media_loop(
     let stop = Arc::new(AtomicBool::new(false));
     let video_active = Arc::new(AtomicBool::new(video));
     let peer_video_expected = Arc::new(AtomicBool::new(video));
+    let peer_cam_off_elapsed_ms = Arc::new(AtomicU64::new(0));
+    let call_t0 = std::time::Instant::now();
     let reset_video_asm = Arc::new(AtomicBool::new(false));
     let cam_on_flag = Arc::new(AtomicBool::new(video && !cam_start_off));
     // Vòng lặp bảo trì kết nối ZRTC + báo cáo RTCP định kỳ (mỗi nhịp 100ms):
@@ -2785,8 +2802,14 @@ async fn media_loop(
                 let has_relay = relay.stream_id() != Some([0, 0, 0, 0]);
                 let is_vid = vid_flag.load(Ordering::Relaxed);
                 if has_relay && !fwd_inited && ticks >= 2 {
-                    let _ = relay.send_req_forward_camera(cam_flag.load(Ordering::Relaxed), 0);
-                    fwd_inited = true;
+                    let c_on = cam_flag.load(Ordering::Relaxed);
+                    // Nếu nhận cuộc gọi video với camera tắt sẵn (`c_on == false`), đợi nhận
+                    // gói đầu từ đối phương (hoặc 800ms) mới gửi `REQ_FWD_CAM_OFF (reason=0)`
+                    // để báo đối phương đã tắt camera mà không làm gián đoạn khởi tạo luồng media.
+                    if c_on || relay.peer_rx_packets() > 0 || ticks >= 8 {
+                        let _ = relay.send_req_forward_camera(c_on, 0);
+                        fwd_inited = true;
+                    }
                 }
                 if is_vid && !transport.has_rx_video() && matches!(ticks, 3 | 10 | 20 | 35 | 55) {
                     transport.send_pli();
@@ -2869,10 +2892,13 @@ async fn media_loop(
     let mut cam_on = video && !cam_start_off;
     let mut speaker_off = false;
     let mut cam_stop: Option<Arc<AtomicBool>> = None;
+    // Luôn khởi tạo sẵn `video_out` (idle 0% CPU khi chưa có gói video) TRƯỚC khi gửi HTTP conf
+    // để luồng UDP RX mở ngay lập tức, không bỏ lỡ gói P2P/media đầu tiên từ đối phương.
+    let video_out = call_video::start_video_pipe(core.clone(), call_id, stop.clone());
+    let vid_rx_pkts = Arc::new(AtomicU64::new(0));
+    let vid_rx_frames = Arc::new(AtomicU64::new(0));
+    let vid_rx_keys = Arc::new(AtomicU64::new(0));
     if video {
-        if cam_start_off {
-            send_call_conf(&sig, &ctx, &snap, &peer, call_id, false, false).await;
-        }
         if cam_on {
             let cs = Arc::new(AtomicBool::new(false));
             call_video::start_capture_with_preview(
@@ -2883,19 +2909,16 @@ async fn media_loop(
                 20,
             );
             cam_stop = Some(cs);
-            // Điện thoại chỉ mở ô video khi nhận 12006 conf `isOnCam=1` ngay khi
-            // vào cuộc gọi (khi nhận cuộc gọi video với camera bật sẵn cần
-            // phát conf isOnCam=1) — thiếu nó là chiều gọi đi không lên hình.
-            send_call_conf(&sig, &ctx, &snap, &peer, call_id, false, true).await;
         }
-    }
-    // Luôn khởi tạo sẵn `video_out` (idle 0% CPU khi chưa có gói video) để nếu người dùng hoặc
-    // đối phương nâng cấp từ cuộc gọi thoại → video giữa chừng thì giải mã & hiện hình ngay tức thì.
-    let video_out = call_video::start_video_pipe(core.clone(), call_id, stop.clone());
-    let vid_rx_pkts = Arc::new(AtomicU64::new(0));
-    let vid_rx_frames = Arc::new(AtomicU64::new(0));
-    let vid_rx_keys = Arc::new(AtomicU64::new(0));
-    if video {
+        // Gửi `/api/voicecall/conf` bất đồng bộ (không chặn khởi tạo luồng nhận UDP).
+        let sig_conf = sig.clone();
+        let ctx_conf = ctx.clone();
+        let snap_conf = snap.clone();
+        let peer_conf = peer.clone();
+        let initial_cam = cam_on;
+        tokio::spawn(async move {
+            send_call_conf(&sig_conf, &ctx_conf, &snap_conf, &peer_conf, call_id, false, initial_cam).await;
+        });
         log(&core, format!("video: pipe bật (cam_on={cam_on})"));
     }
     {
@@ -2910,6 +2933,7 @@ async fn media_loop(
         let peer_ended = peer_ended.clone();
         let core_rx = core.clone();
         let peer_vid_rx = peer_video_expected.clone();
+        let peer_cam_off_rx = peer_cam_off_elapsed_ms.clone();
         let reset_asm_rx = reset_video_asm.clone();
         let mut asm = H264Assembler::default();
         let mut logged_first_vid_pkt = false;
@@ -2922,6 +2946,15 @@ async fn media_loop(
                 }
                 if let Some(peer_cam) = relay_in.take_peer_camera_state() {
                     peer_vid_rx.store(peer_cam, Ordering::Relaxed);
+                    asm.reset();
+                    if peer_cam {
+                        peer_cam_off_rx.store(0, Ordering::Relaxed);
+                        transport.send_pli();
+                    } else {
+                        let off_ms = (call_t0.elapsed().as_millis() as u64).saturating_add(1);
+                        peer_cam_off_rx.store(off_ms, Ordering::Relaxed);
+                        crate::call_video::clear_live_frame("1v1-peer");
+                    }
                     core_rx.emit(
                         "call-peer-cam",
                         json!({"call_id": call_id, "on": peer_cam, "cam_on": peer_cam}),
@@ -2950,6 +2983,15 @@ async fn media_loop(
                         let _ = incoming.try_send((ext_seq, pkt.payload));
                     }
                     PT_H264 | PT_H264_PARAM | PT_HEVC | PT_HEVC_PARAM => {
+                        if !peer_vid_rx.load(Ordering::Relaxed) {
+                            let off_at = peer_cam_off_rx.load(Ordering::Relaxed);
+                            let now_elapsed =
+                                (call_t0.elapsed().as_millis() as u64).saturating_add(1);
+                            if off_at > 0 && now_elapsed.saturating_sub(off_at) < 500 {
+                                // Bỏ qua gói H.264/HEVC còn tồn trên đường truyền ngay sau khi đối phương tắt camera.
+                                continue;
+                            }
+                        }
                         let pt = pkt.payload_type;
                         let pkt_len = pkt.payload.len();
                         vid_rx_pkts.fetch_add(1, Ordering::Relaxed);
@@ -2995,19 +3037,29 @@ async fn media_loop(
         });
     }
 
+    // Chỉ chuyển sang `"connected"` và bắt đầu đếm giây khi thực sự nhận được gói media/P2P
+    // đầu tiên từ đối phương (tránh hiển thị đếm giây giả khi cuộc gọi chưa thông rồi bị ngắt).
+    let mut media_connected = relay.peer_rx_packets() + recvd.load(Ordering::Relaxed) > 0;
+    let mut started = std::time::Instant::now();
     emit(
         &core,
-        json!({"state": "connected", "call_id": call_id, "peer_uid": peer, "video": video, "cam_on": cam_on}),
+        json!({
+            "state": if media_connected { "connected" } else { "connecting" },
+            "call_id": call_id,
+            "peer_uid": peer,
+            "video": video,
+            "cam_on": cam_on,
+        }),
     );
 
-    let started = std::time::Instant::now();
-    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    let mut tick_count: u64 = 0;
     let mut is_muted = muted.load(Ordering::Relaxed);
     let mut sharing_screen = false;
     let mut cam_before_screen = false;
     let mut screen_stop: Option<Arc<AtomicBool>> = None;
     let mut screen_portal: Option<crate::screen_portal::PortalCastSession> = None;
-    let mut last_peer_rx = 0u64;
+    let mut last_peer_rx = relay.peer_rx_packets() + recvd.load(Ordering::Relaxed);
     let mut silent_secs = 0u32;
     loop {
         tokio::select! {
@@ -3015,16 +3067,49 @@ async fn media_loop(
                 if peer_ended.load(Ordering::Relaxed) {
                     break;
                 }
-                // Watchdog: nếu mất tín hiệu liên tục 12s (sau khi đã nhận) hoặc 16s từ đầu vẫn 0 gói → tự ngắt.
+                tick_count = tick_count.wrapping_add(1);
                 let cur_rx = relay.peer_rx_packets() + recvd.load(Ordering::Relaxed);
+                if !media_connected && cur_rx > 0 {
+                    media_connected = true;
+                    started = std::time::Instant::now();
+                    last_peer_rx = cur_rx;
+                    silent_secs = 0;
+                    emit(&core, json!({
+                        "state": "connected",
+                        "call_id": call_id,
+                        "peer_uid": peer,
+                        "video": video,
+                        "seconds": 0,
+                        "sent": sent.load(Ordering::Relaxed),
+                        "recv": recvd.load(Ordering::Relaxed),
+                        "muted": is_muted,
+                        "cam_on": cam_on,
+                        "sharing_screen": sharing_screen,
+                        "speaker_off": speaker_off,
+                    }));
+                }
+                if tick_count % 4 != 0 {
+                    continue;
+                }
+                // Watchdog (1Hz): tự gửi lại stream_register + keepalive + P2P hello khi mất tín hiệu 4s/8s
+                // để khôi phục NAT/mạng chập chờn; ngắt sau 15s (đã kết nối) hoặc 18s (chưa nhận gói đầu).
                 if cur_rx == last_peer_rx {
                     silent_secs = silent_secs.saturating_add(1);
-                    let limit = if cur_rx > 0 { 12 } else { 16 };
+                    if matches!(silent_secs, 4 | 8 | 12) {
+                        if relay.stream_id() != Some([0, 0, 0, 0]) {
+                            let _ = relay.send_stream_register(&session);
+                            let _ = relay.send_keepalive(call_t0.elapsed().as_millis() as u32);
+                        }
+                        if relay.p2p_pending() {
+                            let _ = relay.send_p2p_hello_round();
+                        }
+                    }
+                    let limit = if media_connected { 15 } else { 18 };
                     if silent_secs >= limit {
                         log(
                             &core,
                             format!(
-                                "watchdog {silent_secs}s: mất tín hiệu từ đối phương (sent={} recv={} peer_rx={}) → ngắt cuộc gọi",
+                                "watchdog {silent_secs}s: mất tín hiệu từ đối phương (connected={media_connected} sent={} recv={} peer_rx={}) → ngắt cuộc gọi",
                                 sent.load(Ordering::Relaxed),
                                 recvd.load(Ordering::Relaxed),
                                 relay.peer_rx_packets()
@@ -3041,7 +3126,7 @@ async fn media_loop(
                     log(
                         &core,
                         format!(
-                            "media {}s sent={} recv={} peer_rx={} vid_rx={}/{}/{} p2p={:?} {} {}",
+                            "media {}s connected={media_connected} sent={} recv={} peer_rx={} vid_rx={}/{}/{} p2p={:?} {} {}",
                             secs,
                             sent.load(Ordering::Relaxed),
                             recvd.load(Ordering::Relaxed),
@@ -3055,18 +3140,20 @@ async fn media_loop(
                         ),
                     );
                 }
-                emit(&core, json!({
-                    "state": "connected",
-                    "call_id": call_id,
-                    "peer_uid": peer,
-                    "seconds": started.elapsed().as_secs(),
-                    "sent": sent.load(Ordering::Relaxed),
-                    "recv": recvd.load(Ordering::Relaxed),
-                    "muted": is_muted,
-                    "cam_on": cam_on,
-                    "sharing_screen": sharing_screen,
-                    "speaker_off": speaker_off,
-                }));
+                if media_connected {
+                    emit(&core, json!({
+                        "state": "connected",
+                        "call_id": call_id,
+                        "peer_uid": peer,
+                        "seconds": secs,
+                        "sent": sent.load(Ordering::Relaxed),
+                        "recv": recvd.load(Ordering::Relaxed),
+                        "muted": is_muted,
+                        "cam_on": cam_on,
+                        "sharing_screen": sharing_screen,
+                        "speaker_off": speaker_off,
+                    }));
+                }
             }
             cmd = rx.recv() => {
                 match cmd {
@@ -3314,18 +3401,28 @@ async fn media_loop(
                             .map(|t| t != 0);
                         if let Some(on) = peer_cam_on {
                             peer_video_expected.store(on, Ordering::Relaxed);
-                            if on && !video_active.load(Ordering::Relaxed) {
-                                video_active.store(true, Ordering::Relaxed);
+                            reset_video_asm.store(true, Ordering::Relaxed);
+                            if on {
+                                peer_cam_off_elapsed_ms.store(0, Ordering::Relaxed);
+                                if !video_active.load(Ordering::Relaxed) {
+                                    video_active.store(true, Ordering::Relaxed);
+                                    emit(&core, json!({
+                                        "state": "connected",
+                                        "call_id": call_id,
+                                        "peer_uid": peer,
+                                        "video": true,
+                                        "muted": is_muted,
+                                        "cam_on": cam_on,
+                                        "speaker_off": speaker_off,
+                                    }));
+                                }
+                                // Luôn xin keyframe mới khi đối phương bật lại camera để video lên hình ngay lập tức.
                                 transport.send_pli();
-                                emit(&core, json!({
-                                    "state": "connected",
-                                    "call_id": call_id,
-                                    "peer_uid": peer,
-                                    "video": true,
-                                    "muted": is_muted,
-                                    "cam_on": cam_on,
-                                    "speaker_off": speaker_off,
-                                }));
+                            } else {
+                                let off_ms =
+                                    (call_t0.elapsed().as_millis() as u64).saturating_add(1);
+                                peer_cam_off_elapsed_ms.store(off_ms, Ordering::Relaxed);
+                                crate::call_video::clear_live_frame("1v1-peer");
                             }
                             core.emit(
                                 "call-peer-cam",

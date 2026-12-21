@@ -1366,6 +1366,16 @@ fn handle_call_video(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
             return;
         }
         let has_vid = seq > 0;
+        let now_ms = crate::system::unix_ms();
+        if has_vid
+            && !c.peer_cam_on
+            && c.peer_cam_off_ms > 0
+            && now_ms.saturating_sub(c.peer_cam_off_ms) < 700
+        {
+            // Bỏ qua 1–2 khung hình cũ đang giải mã dở ngay sau khi đối phương vừa tắt camera.
+            zalo_app::call_video::clear_live_frame("1v1-peer");
+            return;
+        }
         let want_portrait = if w > 0 && h > 0 {
             (w as f64 / h as f64) < 1.15
         } else {
@@ -1381,6 +1391,7 @@ fn handle_call_video(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
             c.has_remote_video = has_vid;
             if has_vid {
                 c.peer_cam_on = true;
+                c.peer_cam_off_ms = 0;
             }
             if w > 0 && h > 0 {
                 c.video_w = w;
@@ -1421,17 +1432,24 @@ fn handle_call_local_video(store: &Entity<AppStore>, payload: Value, cx: &mut Ap
 }
 
 fn handle_call_peer_cam(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
+    let cid = payload.get("call_id").and_then(|x| x.as_u64());
     let on = payload
         .get("on")
         .or_else(|| payload.get("cam_on"))
         .and_then(|x| x.as_bool())
         .unwrap_or(true);
+    let now_ms = crate::system::unix_ms();
     store.update(cx, |s, cx| {
         if let Some(c) = s.call_state.as_mut() {
+            if cid.is_some() && cid != Some(c.call_id) {
+                return;
+            }
             c.peer_cam_on = on;
             if on {
+                c.peer_cam_off_ms = 0;
                 c.video = true;
             } else {
+                c.peer_cam_off_ms = now_ms;
                 c.has_remote_video = false;
                 zalo_app::call_video::clear_live_frame("1v1-peer");
             }

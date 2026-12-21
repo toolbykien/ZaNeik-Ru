@@ -204,6 +204,7 @@ pub struct NotifyWindowView {
     sending: bool,
     elapsed_secs: f32,
     last_tick: Instant,
+    tick_scheduled: bool,
     closing: bool,
     _subs: Vec<Subscription>,
 }
@@ -242,6 +243,7 @@ impl NotifyWindowView {
             sending: false,
             elapsed_secs: 0.0,
             last_tick: Instant::now(),
+            tick_scheduled: false,
             closing: false,
             _subs: vec![sub, store_sub],
         }
@@ -356,7 +358,19 @@ impl Render for NotifyWindowView {
                 self.dismiss(window);
                 return div().into_any_element();
             }
-            window.request_animation_frame();
+            if !self.tick_scheduled {
+                self.tick_scheduled = true;
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(33))
+                        .await;
+                    let _ = this.update(cx, |view, cx| {
+                        view.tick_scheduled = false;
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
         }
 
         let remaining_frac = (1.0 - (self.elapsed_secs / AUTO_CLOSE_SECS)).clamp(0.0, 1.0);

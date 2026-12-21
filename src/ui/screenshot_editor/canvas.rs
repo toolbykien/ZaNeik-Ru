@@ -6,7 +6,6 @@
 //! `EditorState::img_to_log`. Tuyệt đối không gọi hàm chuyển pixel trực
 //! tiếp của GPUI (clippy cấm trong `src/ui/**`) — chỉ dùng `crate::ui::zoom::px`.
 
-use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Hsla, InteractiveElement as _, IntoElement, ParentElement, Path, PathBuilder, Pixels, Point,
     Styled, div, point,
@@ -272,6 +271,13 @@ pub fn build_canvas(
     let mut anns: Vec<PaintAnn> = state
         .annotations
         .iter()
+        .filter(|a| {
+            // Vùng che mờ (Blur/Mosaic) đã thả chuột không giữ viền vùng chọn;
+            // chỉ hiện viền khi đang kéo thả (`state.draft`) hoặc khi người dùng
+            // chủ động bấm chọn lại nó bằng công cụ Chọn.
+            !matches!(a.kind, AnnotationKind::Blur { .. })
+                || state.selected_ann_id == Some(a.id)
+        })
         .filter_map(|a| to_paint(a, ox, oy, rx, ry))
         .collect();
     if let Some(draft) = &state.draft {
@@ -649,26 +655,48 @@ pub fn build_loupe(
     bx = bx.clamp(4.0, (vp_w - box_w - 4.0).max(4.0));
     by = by.clamp(4.0, (vp_h - box_h - 4.0).max(4.0));
 
-    let mut grid = div().flex().flex_col().gap(px(0.0));
+    // Lấy mẫu 15×15 pixel lên mảng stack cố định (0 cấp phát heap) và vẽ toàn bộ
+    // bằng một `gpui::canvas` duy nhất thay cho 240 node flexbox `div()` mỗi khung hình.
+    let mut cells = [0u32; 225];
+    let sw_max = screen.width() as i32 - 1;
+    let sh_max = screen.height() as i32 - 1;
+    let mut idx = 0usize;
     for dy in -half..=half {
-        let mut row = div().flex().flex_row().gap(px(0.0));
+        let sy = (py_i + dy).clamp(0, sh_max) as u32;
         for dx in -half..=half {
-            let sx = (px_i + dx).clamp(0, screen.width() as i32 - 1);
-            let sy = (py_i + dy).clamp(0, screen.height() as i32 - 1);
-            let p = screen.get_pixel(sx as u32, sy as u32);
-            let cell_rgb = ((p[0] as u32) << 16) | ((p[1] as u32) << 8) | p[2] as u32;
-            let center = dx == 0 && dy == 0;
-            row = row.child(
-                div()
-                    .w(px(cell))
-                    .h(px(cell))
-                    .flex_shrink_0()
-                    .bg(hex(cell_rgb))
-                    .when(center, |d| d.border_2().border_color(hex(0xffffff))),
-            );
+            let sx = (px_i + dx).clamp(0, sw_max) as u32;
+            let p = screen.get_pixel(sx, sy);
+            cells[idx] = ((p[0] as u32) << 16) | ((p[1] as u32) << 8) | p[2] as u32;
+            idx += 1;
         }
-        grid = grid.child(row);
     }
+
+    let grid = gpui::canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let origin = bounds.origin;
+            for row in 0..15usize {
+                let y = row as f32 * cell;
+                for col in 0..15usize {
+                    let x = col as f32 * cell;
+                    fill_rect(origin, x, y, cell, cell, hex(cells[row * 15 + col]), window);
+                }
+            }
+            let cx_off = (half as f32) * cell;
+            let cy_off = (half as f32) * cell;
+            window.paint_quad(gpui::outline(
+                gpui::Bounds::new(
+                    pt(origin, cx_off, cy_off),
+                    gpui::size(px(cell), px(cell)),
+                ),
+                hex(0xffffff),
+                gpui::BorderStyle::Solid,
+            ));
+        },
+    )
+    .w(px(grid_w))
+    .h(px(grid_w))
+    .flex_shrink_0();
 
     let info = format!(
         "({}, {}) · #{rgb:06X} · {}×",

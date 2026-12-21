@@ -797,6 +797,23 @@ impl ActiveCallWindowView {
                     self.stale_images.push(b);
                 }
             }
+        } else if let ActiveCallSnapshot::OneToOne(c) = &snap {
+            if !c.peer_cam_on || !c.has_remote_video {
+                if let Some(old) = self.frames.remove("1v1-peer") {
+                    self.stale_images.push(old.image);
+                    if let Some(b) = old.blur_image {
+                        self.stale_images.push(b);
+                    }
+                }
+            }
+            if !c.cam_on && !c.sharing_screen {
+                if let Some(old) = self.frames.remove("1v1-local") {
+                    self.stale_images.push(old.image);
+                    if let Some(b) = old.blur_image {
+                        self.stale_images.push(b);
+                    }
+                }
+            }
         }
 
         self.snap = snap;
@@ -829,6 +846,13 @@ impl ActiveCallWindowView {
 
     fn refresh_slot(&mut self, slot: &str) -> bool {
         let Some(live) = zalo_app::call_video::get_live_frame(slot) else {
+            if let Some(old) = self.frames.remove(slot) {
+                self.stale_images.push(old.image);
+                if let Some(b) = old.blur_image {
+                    self.stale_images.push(b);
+                }
+                return true;
+            }
             return false;
         };
         if let Some(cached) = self.frames.get(slot) {
@@ -875,7 +899,7 @@ impl ActiveCallWindowView {
             ActiveCallSnapshot::OneToOne(c) => {
                 let mut v = Vec::new();
                 if c.state != "ended" {
-                    if c.video || c.has_remote_video || c.peer_cam_on {
+                    if c.peer_cam_on && (c.video || c.has_remote_video) {
                         v.push("1v1-peer".to_string());
                     }
                     if c.cam_on || c.sharing_screen || c.has_local_video {
@@ -1234,7 +1258,11 @@ impl ActiveCallWindowView {
             .items_center()
             .justify_center();
 
-        let remote_frame = self.frames.get("1v1-peer");
+        let remote_frame = if call.peer_cam_on {
+            self.frames.get("1v1-peer")
+        } else {
+            None
+        };
         if let Some(rf) = remote_frame {
             // 1. Nền mờ mở rộng (ambient blurred backdrop) cover toàn sân khấu phía sau video dọc 9:16 giống bản `main`.
             let bg_img = rf.blur_image.as_ref().unwrap_or(&rf.image).clone();
@@ -1334,15 +1362,46 @@ impl ActiveCallWindowView {
                     hex(0xfca5a5),
                 ));
             }
-            if call.video && !call.peer_cam_on && call.state == "connected" {
-                center = center.child(status_chip(
-                    t(lang, "Đối phương đang tắt camera", "Peer camera is off"),
-                    hexa(0x0f172a, 0.85),
-                    hex(0xcbd5e1),
-                ));
-            }
 
             stage = stage.child(center);
+        }
+
+        // Thông báo nổi trên đầu cuộc gọi khi đối phương tắt camera trong cuộc gọi video
+        if call.video && !call.peer_cam_on && call.state == "connected" {
+            stage = stage.child(
+                div()
+                    .absolute()
+                    .top(px(14.0))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .px(px(13.0))
+                            .py(px(6.0))
+                            .rounded_full()
+                            .bg(hexa(0x0f172a, 0.88))
+                            .border_1()
+                            .border_color(hexa(0x94a3b8, 0.34))
+                            .shadow_md()
+                            .child(icon(IconKind::Video, 13.0, hex(0x94a3b8)))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(hex(0xe2e8f0))
+                                    .child(t(
+                                        lang,
+                                        "Đối phương đã tắt camera",
+                                        "Peer turned off camera",
+                                    )),
+                            ),
+                    ),
+            );
         }
 
         // Nhãn đối phương tắt micro khi đang có video

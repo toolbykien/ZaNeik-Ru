@@ -327,27 +327,53 @@ impl Render for IncomingCallWindowView {
             )
             .child(
                 div()
-                    .id("inc-win-close")
-                    .size(px(28.0))
-                    .rounded_full()
-                    .bg(hexa(0xffffff, 0.07))
-                    .border_1()
-                    .border_color(hexa(0xffffff, 0.10))
-                    .hover(|s| s.bg(hexa(0xffffff, 0.18)))
                     .flex()
                     .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(move |_, _, cx| {
-                        cx.stop_propagation();
-                        if is_group_close {
-                            call_actions::group_decline(st_close.clone(), cx);
-                        } else {
-                            call_actions::call_decline(st_close.clone(), cx);
-                        }
-                    })
-                    .child(icon(IconKind::Close, 14.0, hex(0xcfe0f5))),
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .id("inc-win-minimize")
+                            .size(px(28.0))
+                            .rounded_full()
+                            .bg(hexa(0xffffff, 0.07))
+                            .border_1()
+                            .border_color(hexa(0xffffff, 0.10))
+                            .hover(|s| s.bg(hexa(0xffffff, 0.18)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                window.minimize_window();
+                            })
+                            .child(icon(IconKind::MinusLine, 14.0, hex(0xcfe0f5))),
+                    )
+                    .child(
+                        div()
+                            .id("inc-win-close")
+                            .size(px(28.0))
+                            .rounded_full()
+                            .bg(hexa(0xffffff, 0.07))
+                            .border_1()
+                            .border_color(hexa(0xffffff, 0.10))
+                            .hover(|s| s.bg(hexa(0xffffff, 0.18)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                if is_group_close {
+                                    call_actions::group_decline(st_close.clone(), cx);
+                                } else {
+                                    call_actions::call_decline(st_close.clone(), cx);
+                                }
+                            })
+                            .child(icon(IconKind::Close, 14.0, hex(0xcfe0f5))),
+                    ),
             );
 
         // Thân thẻ căn giữa với avatar 84px + 2 vòng halo xanh dịu chuẩn bản `main`
@@ -608,6 +634,9 @@ impl Render for IncomingCallWindowView {
             .flex_col()
             .justify_between()
             .gap(px(10.0))
+            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                window.start_window_move();
+            })
             .child(top_bar)
             .child(caller_block)
             .child(actions);
@@ -853,10 +882,13 @@ pub fn sync_incoming_window(
         titlebar: None,
         focus: true,
         show: true,
+        #[cfg(target_os = "windows")]
         kind: WindowKind::PopUp,
+        #[cfg(not(target_os = "windows"))]
+        kind: WindowKind::Normal,
         is_movable: true,
         is_resizable: false,
-        is_minimizable: false,
+        is_minimizable: true,
         window_background: WindowBackgroundAppearance::Transparent,
         window_decorations: Some(WindowDecorations::Client),
         app_id: Some("zaneik-incoming-call".to_string()),
@@ -866,6 +898,14 @@ pub fn sync_incoming_window(
     let store_open = store.clone();
     let initial_popup = popup_state;
     let open_task = cx.open_window(options, move |window, cx| {
+        #[cfg(target_os = "windows")]
+        configure_windows_incoming_window(window);
+        let win_title = if initial_popup.name.trim().is_empty() {
+            "Cuộc gọi đến - ZaNeik".to_string()
+        } else {
+            format!("Cuộc gọi đến: {} - ZaNeik", initial_popup.name.trim())
+        };
+        window.set_window_title(&win_title);
         let store_close = store_open.clone();
         let is_group_close = initial_popup.is_group;
         window.on_window_should_close(cx, move |_window, cx| {
@@ -922,4 +962,76 @@ pub fn sync_incoming_window(
         }
     })
     .detach();
+}
+
+/// Trên Windows 11, cửa sổ `WindowKind::Normal` bị DWM vẽ thêm viền 1px và bo góc 8px
+/// đè lên thẻ bo tròn 20px của GPUI. Dùng `WindowKind::PopUp` (nền trong suốt thuần)
+/// kết hợp bật `WS_MINIMIZEBOX | WS_SYSMENU` + `WS_EX_APPWINDOW` và tắt viền/bo góc DWM
+/// để vừa bo góc sạch vừa thu nhỏ được xuống thanh tác vụ.
+#[cfg(target_os = "windows")]
+fn configure_windows_incoming_window(window: &Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::{
+        Foundation::HWND,
+        Graphics::Dwm::{
+            DwmSetWindowAttribute, DWMWCP_DONOTROUND, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+        },
+        UI::WindowsAndMessaging::{
+            GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE,
+            SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_BORDER,
+            WS_CAPTION, WS_DLGFRAME, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_MINIMIZEBOX,
+            WS_SYSMENU, WS_THICKFRAME,
+        },
+    };
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = handle.hwnd.get() as HWND;
+
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        let new_style = (style & !(WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_DLGFRAME))
+            | WS_MINIMIZEBOX
+            | WS_SYSMENU;
+        if new_style != style {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, new_style as isize);
+        }
+
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let new_ex = (ex_style & !WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW;
+        if new_ex != ex_style {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex as isize);
+        }
+
+        let no_round = DWMWCP_DONOTROUND as u32;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            (&no_round as *const u32).cast(),
+            size_of::<u32>() as u32,
+        );
+
+        let no_border = DWMWA_COLOR_NONE;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR as u32,
+            (&no_border as *const u32).cast(),
+            size_of::<u32>() as u32,
+        );
+
+        let _ = SetWindowPos(
+            hwnd,
+            core::ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
 }

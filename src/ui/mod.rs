@@ -285,6 +285,7 @@ impl RootShell {
         subs.push(cx.observe_window_activation(window, |this, window, cx| {
             let active = window.is_window_active();
             system::SystemManager::set_window_focused(active);
+            common::set_main_window_active(active);
             #[cfg(target_os = "windows")]
             if active {
                 sync_native_titlebar(window, &this.store.read(cx).shell_settings.theme);
@@ -1911,6 +1912,7 @@ impl Render for RootShell {
         } else {
             main_stage = main_stage.child(
                 div()
+                    .relative()
                     .flex_1()
                     .min_w(px(0.0))
                     .h_full()
@@ -1921,7 +1923,8 @@ impl Render for RootShell {
                             .border_color(pal.border)
                             .shadow_sm()
                     })
-                    .child(chat_el),
+                    .child(chat_el)
+                    .child(self.call_pill.clone()),
             );
             if with_info && !info_overlay {
                 if floating_islands {
@@ -2432,9 +2435,6 @@ impl Render for RootShell {
         }
 
         root = root.child(body);
-
-        // --- Tab nổi cuộc gọi đang diễn ra neo mép phải khung chat (hover bung chi tiết, kéo lên/xuống) ---
-        root = root.child(self.call_pill.clone());
 
         // Lớp bắt chuột toàn cửa sổ trong lúc đang giữ/kéo giọt nước (nằm trên cùng của `root`,
         // trên cả titlebar, scrim, drawer, sidebar, chat & call pill để kéo lên/xuống mượt ở mọi chế độ).

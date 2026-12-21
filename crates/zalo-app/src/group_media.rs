@@ -296,7 +296,7 @@ impl GroupMediaRunner {
                     let has_relay = relay.stream_id() != Some([0, 0, 0, 0]);
                     if has_relay && !fwd_inited && ticks >= 2 {
                         let c_on = cam_flag.load(Ordering::Relaxed);
-                        let _ = relay.send_req_forward_camera(c_on, if c_on { 0 } else { 9 });
+                        let _ = relay.send_req_forward_camera(c_on, 0);
                         fwd_inited = true;
                     }
                     // TWCC (`0x05`) chỉ cần ~0.7 gói/s; engine cũ gửi 10/s.
@@ -841,9 +841,7 @@ impl GroupMediaRunner {
 
     pub fn set_camera_on(&self, on: bool) {
         self.cam_on.store(on, Ordering::Relaxed);
-        let _ = self
-            .relay
-            .send_req_forward_camera(on, if on { 0 } else { 9 });
+        let _ = self.relay.send_req_forward_camera(on, 0);
         // KHÔNG gửi `ReqForward 0x0d` dạng 10 byte (count + layer + bitrate + w/h) nữa.
         // Bản tin `0x0d` chỉ mang danh sách đăng ký nhận luồng `[uid, mask]`;
         // cùng subCmd nhưng payload khác sẽ bị SFU/điện thoại hiểu sai. Cấu hình chất

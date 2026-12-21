@@ -496,14 +496,25 @@ pub fn capability() -> OcrCapability {
     }
 }
 
-/// Giải phóng mọi session ONNX đã nạp trong RAM (gọi sau khi tải/xoá mô hình
-/// để lần OCR tiếp theo nạp lại mô hình mới).
+/// Giải phóng mọi session ONNX đã nạp trong RAM (gọi sau khi tải/xoá mô hình,
+/// sau 60s không dùng OCR, hoặc khi ẩn xuống khay hệ thống).
 pub fn clear_runtime_cache() {
     invalidate_install_cache();
     #[cfg(not(target_os = "macos"))]
     {
-        if let Ok(mut g) = runtime_cache().lock() {
+        OCR_USE_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let had_any = if let Ok(mut g) = runtime_cache().lock() {
+            let had = g.det_640.is_some()
+                || g.det_960.is_some()
+                || !g.rec_models.is_empty()
+                || !g.chars_by_pack.is_empty();
             *g = OcrRuntimeCache::default();
+            had
+        } else {
+            false
+        };
+        if had_any {
+            crate::app::media_cache::purge_allocator_memory();
         }
     }
 }
@@ -1192,15 +1203,54 @@ fn load_static_onnx(
 }
 
 #[cfg(not(target_os = "macos"))]
+const MAX_REC_MODELS: usize = 2;
+
+#[cfg(not(target_os = "macos"))]
+const OCR_IDLE_UNLOAD_SECS: u64 = 60;
+
+#[cfg(not(target_os = "macos"))]
+static OCR_USE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(not(target_os = "macos"))]
+fn touch_runtime_cache_use() {
+    let gen = OCR_USE_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    crate::app::spawn_bg(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(OCR_IDLE_UNLOAD_SECS)).await;
+        if OCR_USE_GEN.load(std::sync::atomic::Ordering::SeqCst) != gen {
+            return;
+        }
+        let _ = tokio::task::spawn_blocking(move || {
+            if OCR_USE_GEN.load(std::sync::atomic::Ordering::SeqCst) != gen {
+                return;
+            }
+            let had_any = if let Ok(mut g) = runtime_cache().lock() {
+                let had = g.det_640.is_some()
+                    || g.det_960.is_some()
+                    || !g.rec_models.is_empty()
+                    || !g.chars_by_pack.is_empty();
+                *g = OcrRuntimeCache::default();
+                had
+            } else {
+                false
+            };
+            if had_any {
+                crate::app::media_cache::purge_allocator_memory();
+            }
+        })
+        .await;
+    });
+}
+
+#[cfg(not(target_os = "macos"))]
 #[derive(Default)]
 struct OcrRuntimeCache {
     det_640: Option<std::sync::Arc<tract_onnx::prelude::TypedRunnableModel>>,
     det_960: Option<std::sync::Arc<tract_onnx::prelude::TypedRunnableModel>>,
-    /// Rec model theo (gói, bề ngang bucket) — tối đa vài gói trong RAM.
-    rec_models: std::collections::HashMap<
+    /// LRU tối đa [`MAX_REC_MODELS`] bản `rec_model` theo `(gói, bề ngang bucket)`.
+    rec_models: std::collections::VecDeque<(
         (OcrLangPack, usize),
         std::sync::Arc<tract_onnx::prelude::TypedRunnableModel>,
-    >,
+    )>,
     /// Character dict đã parse theo gói.
     chars_by_pack: std::collections::HashMap<OcrLangPack, Vec<String>>,
 }
@@ -1214,6 +1264,7 @@ fn runtime_cache() -> &'static std::sync::Mutex<OcrRuntimeCache> {
 
 #[cfg(not(target_os = "macos"))]
 fn det_model(size: usize) -> Result<std::sync::Arc<tract_onnx::prelude::TypedRunnableModel>, String> {
+    touch_runtime_cache_use();
     let mut g = runtime_cache()
         .lock()
         .map_err(|e| format!("Khoá cache OCR bị lỗi: {e}"))?;
@@ -1236,16 +1287,25 @@ fn rec_model(
     pack: OcrLangPack,
     bucket_w: usize,
 ) -> Result<std::sync::Arc<tract_onnx::prelude::TypedRunnableModel>, String> {
+    touch_runtime_cache_use();
+    let key = (pack, bucket_w);
     let mut g = runtime_cache()
         .lock()
         .map_err(|e| format!("Khoá cache OCR bị lỗi: {e}"))?;
-    if let Some(m) = g.rec_models.get(&(pack, bucket_w)) {
-        return Ok(std::sync::Arc::clone(m));
+    if let Some(pos) = g.rec_models.iter().position(|(k, _)| *k == key) {
+        if let Some((k, m)) = g.rec_models.remove(pos) {
+            let ret = std::sync::Arc::clone(&m);
+            g.rec_models.push_front((k, m));
+            return Ok(ret);
+        }
     }
     let path = model_dir().join(rec_model_file(pack).name);
     let model = load_static_onnx(&path, &[1, 3, 48, bucket_w])?;
     g.rec_models
-        .insert((pack, bucket_w), std::sync::Arc::clone(&model));
+        .push_front((key, std::sync::Arc::clone(&model)));
+    while g.rec_models.len() > MAX_REC_MODELS {
+        g.rec_models.pop_back();
+    }
     Ok(model)
 }
 
