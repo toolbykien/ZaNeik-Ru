@@ -19,17 +19,22 @@ use std::time::Duration;
 use gpui::prelude::*;
 use crate::ui::zoom::{logical, px};
 use gpui::{
-    AnyElement, App, AsyncApp, Context, Entity, FocusHandle, Focusable, FontWeight, ImageSource,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
-    RenderImage, ScrollDelta, ScrollEvent, SharedString, Subscription, Window, div, img,
-    relative,
+    AnimationExt as _, AnyElement, App, AsyncApp, Context, Entity, FocusHandle, Focusable,
+    FontWeight, ImageSource, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ObjectFit, RenderImage, ScrollDelta, ScrollEvent, SharedString, Subscription,
+    Window, div, img, relative,
 };
 use gpui_component::tooltip::Tooltip;
 
 use crate::api;
 use crate::app::{
     AppEvent, AppStore, SideCtxMenu, SideCtxTarget, SideMediaKind, chat_actions, media_cache,
-    spawn_bg,
+    ocr_actions, spawn_bg,
+};
+use crate::system::ocr::{self, OcrCapability};
+use crate::ui::ocr_popup::{
+    OcrPopupController, compute_ocr_popup_anchor, ocr_popup_width, render_ocr_bbox_overlays,
+    render_ocr_popup,
 };
 use crate::app::video_player::{VideoPlayer, VideoTickState, fmt_video_time, probe_video};
 use crate::i18n::t;
@@ -124,6 +129,17 @@ pub struct LightboxView {
     video_fullscreen: bool,
     close_reclaim_seq: u64,
     cached_matched_msg_idx: Option<(String, Option<usize>)>,
+    /// Popup OCR dùng chung (Slice S9) + trạng thái auto-detect/corner pill.
+    ocr_popup: OcrPopupController,
+    ocr_detect_key: String,
+    ocr_detect_seq: u64,
+    ocr_session_gen: u64,
+    ocr_has_text: bool,
+    ocr_pill_gen: u64,
+    ocr_run_seq: u64,
+    ocr_pending_run: bool,
+    ocr_last_model_rev: u64,
+    ocr_current_arc: Option<Arc<RenderImage>>,
     _subs: Vec<Subscription>,
 }
 
@@ -150,6 +166,14 @@ impl LightboxView {
                 this.backdrop_down_pos = None;
                 this.last_slide_key.clear();
                 this.cached_matched_msg_idx = None;
+                this.ocr_popup.close();
+                this.ocr_has_text = false;
+                this.ocr_detect_key.clear();
+                this.ocr_detect_seq = this.ocr_detect_seq.wrapping_add(1);
+                this.ocr_run_seq = this.ocr_run_seq.wrapping_add(1);
+                this.ocr_session_gen = this.ocr_session_gen.wrapping_add(1);
+                this.ocr_pending_run = false;
+                this.ocr_current_arc = None;
                 this.video_fullscreen = false;
                 this.stop_video();
                 if was {
@@ -159,6 +183,12 @@ impl LightboxView {
                 }
             }
             cx.notify();
+        });
+        let ocr_sub = cx.subscribe(&store, |this, _, event, cx| {
+            if matches!(event, AppEvent::LightboxRunOcr) {
+                this.ocr_pending_run = true;
+                cx.notify();
+            }
         });
         Self {
             store,
@@ -178,7 +208,17 @@ impl LightboxView {
             video_fullscreen: false,
             close_reclaim_seq: 0,
             cached_matched_msg_idx: None,
-            _subs: vec![sub],
+            ocr_popup: OcrPopupController::new(),
+            ocr_detect_key: String::new(),
+            ocr_detect_seq: 0,
+            ocr_session_gen: 0,
+            ocr_has_text: false,
+            ocr_pill_gen: 0,
+            ocr_run_seq: 0,
+            ocr_pending_run: false,
+            ocr_last_model_rev: 0,
+            ocr_current_arc: None,
+            _subs: vec![sub, ocr_sub],
         }
     }
 
@@ -443,13 +483,206 @@ impl LightboxView {
         }
     }
 
+    fn close_ocr_popup(&mut self) {
+        self.ocr_popup.close();
+        // Huỷ hiệu lực kết quả đang chạy nền để không tự mở lại popup đã đóng.
+        self.ocr_run_seq = self.ocr_run_seq.wrapping_add(1);
+    }
+
+    /// Auto-detect chữ (debounce 180ms, chỉ khi capability Ready) + tiêu thụ
+    /// yêu cầu chạy OCR (corner pill / menu chuột phải / tải mô hình xong).
+    /// Chỉ gọi khi ảnh HD đã nạp xong (`!loading_hd`, không phải video).
+    fn maybe_ocr_detect_and_pending(
+        &mut self,
+        arc_img: Arc<RenderImage>,
+        slide_key: &str,
+        rot: u32,
+        url: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let (rev, ocr_enabled, auto_detect) = {
+            let s = self.store.read(cx);
+            (
+                s.ocr_model_rev,
+                s.shell_settings.ocr_enabled,
+                s.shell_settings.ocr_auto_detect_lightbox,
+            )
+        };
+        if rev != self.ocr_last_model_rev {
+            let was_waiting = self.ocr_popup.waiting_model_download;
+            let pending_pack = self
+                .ocr_popup
+                .pending_download_pack
+                .unwrap_or(ocr::OcrLangPack::ViLatin);
+            self.ocr_last_model_rev = rev;
+            if was_waiting && ocr::is_pack_installed(pending_pack) {
+                self.ocr_pending_run = true;
+            }
+        }
+        self.ocr_current_arc = Some(arc_img.clone());
+        let cache_key =
+            ocr_actions::cache_key_for_lang(url, rot, self.ocr_popup.lang_choice);
+
+        // --- Auto-detect: chỉ một lần cho mỗi slide, debounce 180ms ---
+        if ocr_enabled && auto_detect && self.ocr_detect_key != slide_key {
+            if matches!(ocr::capability(), OcrCapability::Ready { .. }) {
+                self.ocr_detect_key = slide_key.to_string();
+                self.ocr_detect_seq = self.ocr_detect_seq.wrapping_add(1);
+                let seq = self.ocr_detect_seq;
+                let session = self.ocr_session_gen;
+                if let Some(cached) = ocr_actions::cached_result(&cache_key) {
+                    self.ocr_has_text = !cached.lines.is_empty();
+                    if self.ocr_has_text {
+                        self.ocr_pill_gen = self.ocr_pill_gen.wrapping_add(1);
+                    }
+                } else {
+                    let slide_owned = slide_key.to_string();
+                    let arc_det = arc_img.clone();
+                    cx.spawn(async move |weak, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(180))
+                            .await;
+                        let still = weak
+                            .update(cx, |this, _cx| {
+                                this.ocr_detect_seq == seq
+                                    && this.ocr_session_gen == session
+                                    && this.last_slide_key == slide_owned
+                            })
+                            .unwrap_or(false);
+                        if !still {
+                            return;
+                        }
+                        let det = spawn_bg(async move {
+                            let rgba = tokio::task::spawn_blocking(move || {
+                                ocr_actions::render_image_to_rgba(&arc_det)
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                            match rgba {
+                                Some(r) => ocr::detect_has_text(r).await,
+                                None => Ok(false),
+                            }
+                        })
+                        .await;
+                        let _ = weak.update(cx, |this, cx| {
+                            if this.ocr_detect_seq == seq
+                                && this.ocr_session_gen == session
+                                && this.last_slide_key == slide_owned
+                                && matches!(det, Ok(Ok(true)))
+                            {
+                                this.ocr_has_text = true;
+                                this.ocr_pill_gen = this.ocr_pill_gen.wrapping_add(1);
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                }
+            }
+        }
+
+        // --- Tiêu thụ yêu cầu chạy OCR thật ---
+        if !self.ocr_pending_run {
+            return;
+        }
+        if let ocr::OcrLangChoice::Pack(p) = self.ocr_popup.lang_choice {
+            if !ocr::is_pack_installed(p) {
+                self.ocr_pending_run = false;
+                self.ocr_popup.pending_download_pack = Some(p);
+                self.ocr_popup.set_needs_download(p.download_size_mb());
+                return;
+            }
+        }
+        match ocr::capability() {
+            OcrCapability::NeedsModelDownload { size_mb } => {
+                self.ocr_pending_run = false;
+                self.ocr_popup.set_needs_download(size_mb);
+            }
+            OcrCapability::Unsupported(msg) => {
+                self.ocr_pending_run = false;
+                self.ocr_popup.set_error(msg);
+            }
+            OcrCapability::Ready { .. } => {
+                self.ocr_pending_run = false;
+                if let Some(cached) = ocr_actions::cached_result(&cache_key) {
+                    self.ocr_has_text = !cached.lines.is_empty();
+                    self.ocr_popup.set_ready(cached);
+                    return;
+                }
+                self.ocr_run_seq = self.ocr_run_seq.wrapping_add(1);
+                let seq = self.ocr_run_seq;
+                let session = self.ocr_session_gen;
+                let slide_owned = slide_key.to_string();
+                let ck = cache_key.clone();
+                let ocr_choice = self.ocr_popup.lang_choice;
+                let lang = self.store.read(cx).lang();
+                let lang_err = lang;
+                let arc_run = arc_img.clone();
+                self.ocr_popup.set_loading();
+                cx.spawn(async move |weak, cx| {
+                    let result = spawn_bg(async move {
+                        let rgba = tokio::task::spawn_blocking(move || {
+                            ocr_actions::render_image_to_rgba(&arc_run)
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        match rgba {
+                            Some(r) => ocr::recognize_rgba_with_lang(r, ocr_choice).await,
+                            None => Err(t(
+                                lang,
+                                "Không đọc được khung hình ảnh để quét chữ",
+                                "Could not read the image frame for OCR",
+                            )
+                            .to_string()),
+                        }
+                    })
+                    .await;
+                    let result: Result<ocr::OcrResult, String> = match result {
+                        Ok(r) => r,
+                        Err(e) => Err(t(
+                            lang_err,
+                            "Tác vụ quét chữ bị gián đoạn",
+                            "OCR task was interrupted",
+                        )
+                        .to_string()
+                        + &format!(": {e}")),
+                    };
+                    let _ = weak.update(cx, |this, cx| {
+                        if this.ocr_run_seq == seq
+                            && this.ocr_session_gen == session
+                            && this.last_slide_key == slide_owned
+                        {
+                            match result {
+                                Ok(res) => {
+                                    this.ocr_has_text = !res.lines.is_empty();
+                                    ocr_actions::put_cached_result(ck, res.clone());
+                                    this.ocr_popup.set_ready(res);
+                                }
+                                Err(e) => this.ocr_popup.set_error(e),
+                            }
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
     fn handle_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = ev.keystroke.key.as_str();
         let ch = ev.keystroke.key_char.as_deref().unwrap_or("");
         match key {
             "escape" => {
                 cx.stop_propagation();
-                if self.video_fullscreen {
+                if self.ocr_popup.is_open() {
+                    // Esc đóng CHỈ popup OCR, không đóng Lightbox.
+                    self.close_ocr_popup();
+                    window.focus(&self.focus_handle, cx);
+                    cx.notify();
+                } else if self.video_fullscreen {
                     self.video_fullscreen = false;
                     if window.is_fullscreen() {
                         window.toggle_fullscreen();
@@ -628,6 +861,15 @@ impl Render for LightboxView {
             self.pan_y = 0.0;
             self.pan_drag = None;
             self.video_down_pos = None;
+            // Đổi slide: đóng popup OCR và reset toàn bộ trạng thái detect/run cũ.
+            self.ocr_has_text = false;
+            self.ocr_detect_key.clear();
+            self.ocr_detect_seq = self.ocr_detect_seq.wrapping_add(1);
+            self.ocr_run_seq = self.ocr_run_seq.wrapping_add(1);
+            self.ocr_session_gen = self.ocr_session_gen.wrapping_add(1);
+            self.ocr_pending_run = false;
+            self.ocr_current_arc = None;
+            self.ocr_popup.close();
             if item.video {
                 self.start_video_for_url(item.url.clone(), cx);
             } else {
@@ -1474,6 +1716,75 @@ impl Render for LightboxView {
                 let fit_w = (nat_w * fit_scale * zoom_val as f32).max(1.0);
                 let fit_h = (nat_h * fit_scale * zoom_val as f32).max(1.0);
                 let img_radius = if zoom_val <= 1.01 { 10.0 } else { 0.0 };
+                if !loading_hd {
+                    self.maybe_ocr_detect_and_pending(arc_img.clone(), &slide_key, rot, &url, cx);
+                }
+                let ocr_overlays: Vec<AnyElement> = if !loading_hd && self.ocr_popup.show_bboxes {
+                    match self.ocr_popup.result().cloned() {
+                        Some(res) => {
+                            let view_ent = cx.entity().clone();
+                            let hl = self.ocr_popup.highlighted_line;
+                            render_ocr_bbox_overlays(
+                                &res.lines,
+                                fit_w,
+                                fit_h,
+                                hl,
+                                pal,
+                                move |idx, text, cx| {
+                                    view_ent.update(cx, |this, cx| {
+                                        this.ocr_popup.highlighted_line = Some(idx);
+                                        let txt = text.clone();
+                                        let st = this.store.clone();
+                                        cx.spawn(async move |weak, cx| {
+                                            let ok = spawn_bg(async move {
+                                                tokio::task::spawn_blocking(move || {
+                                                    crate::app::copy_to_clipboard(&txt)
+                                                })
+                                                .await
+                                                .unwrap_or(false)
+                                            })
+                                            .await
+                                            .unwrap_or(false);
+                                            let _ = cx.update(|cx| {
+                                                st.update(cx, |s, cx| {
+                                                    let lang = s.lang();
+                                                    let m = if ok {
+                                                        t(
+                                                            lang,
+                                                            "Đã sao chép dòng chữ OCR",
+                                                            "Copied OCR line",
+                                                        )
+                                                    } else {
+                                                        t(
+                                                            lang,
+                                                            "Không sao chép được dòng chữ",
+                                                            "Could not copy the line",
+                                                        )
+                                                    };
+                                                    s.show_toast(m.to_string(), !ok, cx);
+                                                });
+                                            });
+                                            cx.background_executor()
+                                                .timer(Duration::from_millis(1200))
+                                                .await;
+                                            let _ = weak.update(cx, |this, cx| {
+                                                if this.ocr_popup.highlighted_line == Some(idx) {
+                                                    this.ocr_popup.highlighted_line = None;
+                                                    cx.notify();
+                                                }
+                                            });
+                                        })
+                                        .detach();
+                                        cx.notify();
+                                    });
+                                },
+                            )
+                        }
+                        None => Vec::new(),
+                    }
+                } else {
+                    Vec::new()
+                };
                 div()
                     .relative()
                     .w(px(stage_w))
@@ -1506,7 +1817,8 @@ impl Render for LightboxView {
                                     .h(px(fit_h))
                                     .rounded(px(img_radius))
                                     .object_fit(ObjectFit::Contain),
-                            ),
+                            )
+                            .children(ocr_overlays),
                     )
                     .when(loading_hd, |el| {
                         el.child(
@@ -1912,6 +2224,160 @@ impl Render for LightboxView {
             }
         }
 
+        // Corner pill "Đọc chữ" (auto-detect) neo dưới thanh công cụ trên bên phải.
+        let ocr_pill_el: Option<AnyElement> = if !is_video
+            && self.store.read(cx).shell_settings.ocr_enabled
+            && (self.ocr_has_text || self.ocr_popup.is_open())
+        {
+            let view_pill = cx.entity().clone();
+            let pill_open = self.ocr_popup.is_open();
+            let pill_gen = self.ocr_pill_gen;
+            let pill = div()
+                .id("lb-ocr-corner-pill")
+                .absolute()
+                .top(px(62.0))
+                .right(px(16.0))
+                .h(px(34.0))
+                .px(px(12.0))
+                .rounded_full()
+                .bg(if pill_open { pal.accent_soft } else { pal.glass })
+                .border_1()
+                .border_color(if pill_open { pal.accent } else { pal.border_strong })
+                .shadow_lg()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .cursor_pointer()
+                .hover(|s| s.bg(pal.hover_subtle))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    view_pill.update(cx, |this, cx| {
+                        if this.ocr_popup.is_open() {
+                            this.close_ocr_popup();
+                        } else {
+                            this.ocr_pending_run = true;
+                        }
+                        cx.notify();
+                    });
+                })
+                .child(icon(
+                    IconKind::ScanText,
+                    15.0,
+                    if pill_open { pal.accent_fg } else { pal.accent },
+                ))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.text)
+                        .child(t(lang, "Đọc chữ", "Read text").to_string()),
+                );
+            let el: AnyElement = if cx.reduce_motion() {
+                pill.into_any_element()
+            } else {
+                pill.with_animation(
+                    ("lb-ocr-corner-pill-anim", pill_gen),
+                    gpui::Animation::new(Duration::from_millis(180))
+                        .with_easing(gpui::ease_out_quint()),
+                    |el, delta| el.opacity(delta).top(px(66.0 - 4.0 * delta)),
+                )
+                .into_any_element()
+            };
+            Some(el)
+        } else {
+            None
+        };
+
+        // Popup OCR nổi bên phải ảnh, ngay dưới corner pill (kẹp trong viewport).
+        let ocr_popup_el: Option<AnyElement> = if !is_video && self.ocr_popup.is_open() {
+            let pw = ocr_popup_width(vw);
+            let (pop_x, pop_y) = compute_ocr_popup_anchor(
+                vw - 16.0 - pw,
+                106.0,
+                pw,
+                crate::ui::ocr_popup::OCR_POPUP_MAX_H,
+                vw,
+                vh,
+            );
+            Some(
+                div()
+                    .absolute()
+                    .left(px(pop_x))
+                    .top(px(pop_y))
+                    .child(render_ocr_popup(
+                        cx.entity().clone(),
+                        &mut self.ocr_popup,
+                        self.store.clone(),
+                        pal,
+                        lang,
+                        window,
+                        cx,
+                        vw,
+                        true,
+                        |this, cx| {
+                            this.close_ocr_popup();
+                            cx.notify();
+                        },
+                        |this, cx| {
+                            this.ocr_pending_run = true;
+                            cx.notify();
+                        },
+                        |this, _window, cx| {
+                            let Some(res) = this.ocr_popup.result().cloned() else {
+                                return;
+                            };
+                            let text = res.full_text;
+                            if text.trim().is_empty() {
+                                return;
+                            }
+                            let lang = this.store.read(cx).lang();
+                            this.store.update(cx, |s, cx| {
+                                cx.emit(AppEvent::ComposerInsertText(text.clone()));
+                                cx.emit(AppEvent::FocusComposer);
+                                s.show_toast(
+                                    t(lang, "Đã chèn chữ vào ô chat", "Inserted text into chat")
+                                        .to_string(),
+                                    false,
+                                    cx,
+                                );
+                                cx.notify();
+                            });
+                            this.close_ocr_popup();
+                            cx.notify();
+                        },
+                        |this, cx| {
+                            this.ocr_popup.show_bboxes = !this.ocr_popup.show_bboxes;
+                            cx.notify();
+                        },
+                        |this, cx| {
+                            this.ocr_popup.waiting_model_download = true;
+                            cx.notify();
+                        },
+                        |this, choice, cx| {
+                            this.ocr_popup.lang_choice = choice;
+                            match choice {
+                                ocr::OcrLangChoice::Pack(p)
+                                    if !ocr::is_pack_installed(p) =>
+                                {
+                                    this.ocr_popup.pending_download_pack = Some(p);
+                                    this.ocr_popup
+                                        .set_needs_download(p.download_size_mb());
+                                }
+                                _ => {
+                                    this.ocr_popup.pending_download_pack = None;
+                                    this.ocr_pending_run = true;
+                                }
+                            }
+                            cx.notify();
+                        },
+                    ))
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+
         // --- Dải Filmstrip thumbnail bên dưới ---
         let mut root = div()
             .id("lb-root")
@@ -1959,7 +2425,9 @@ impl Render for LightboxView {
             }))
             .when(!vid_fs, |el| el.child(top_bar))
             .child(stage_wrap)
-            .when_some(video_ctrl_bar, |el, bar| el.child(bar));
+            .when_some(video_ctrl_bar, |el, bar| el.child(bar))
+            .when_some(ocr_pill_el, |el, p| el.child(p))
+            .when_some(ocr_popup_el, |el, p| el.child(p));
 
         if multi && !vid_fs {
             let (win_start, win_end) = filmstrip_window(total, index, FILMSTRIP_WINDOW);

@@ -48,18 +48,66 @@ fn detect_display_hz(cx: &App) -> u32 {
         .unwrap_or(120)
 }
 
+#[cfg(target_os = "windows")]
+unsafe fn bring_hwnd_to_foreground(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, HWND_NOTOPMOST,
+        HWND_TOPMOST, IsIconic, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW,
+        SetForegroundWindow, SetWindowPos, ShowWindow,
+    };
+
+    if hwnd.is_null() {
+        return;
+    }
+    if IsIconic(hwnd) != 0 {
+        ShowWindow(hwnd, SW_RESTORE);
+    } else {
+        ShowWindow(hwnd, SW_SHOW);
+    }
+    let fg = GetForegroundWindow();
+    let fg_tid = if !fg.is_null() {
+        GetWindowThreadProcessId(fg, core::ptr::null_mut())
+    } else {
+        0
+    };
+    let cur_tid = GetCurrentThreadId();
+    let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(fg_tid, cur_tid, 1) != 0;
+    // Kỹ thuật nâng Z-order an toàn (TOPMOST -> NOTOPMOST) để cửa sổ luôn nổi lên trước app khác.
+    SetWindowPos(
+        hwnd,
+        HWND_TOPMOST,
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+    );
+    SetWindowPos(
+        hwnd,
+        HWND_NOTOPMOST,
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+    );
+    BringWindowToTop(hwnd);
+    SetForegroundWindow(hwnd);
+    if attached {
+        AttachThreadInput(fg_tid, cur_tid, 0);
+    }
+}
+
 /// Đưa cửa sổ chính của ZaNeik lên trên cùng (foreground) trên Windows, vượt qua
 /// cơ chế chặn focus-stealing khi gọi từ khay hệ thống (tray) hoặc tiến trình thứ 2.
 #[cfg(target_os = "windows")]
 fn bring_app_window_to_foreground() {
     use windows_sys::core::BOOL;
     use windows_sys::Win32::Foundation::{HWND, LPARAM};
-    use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId};
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, EnumWindows, GetForegroundWindow, GetWindowTextW,
-        GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindowVisible,
-        SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW, SetForegroundWindow,
-        SetWindowPos, ShowWindow,
+        EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
     };
 
     struct FindCtx {
@@ -92,52 +140,60 @@ fn bring_app_window_to_foreground() {
             found: core::ptr::null_mut(),
         };
         EnumWindows(Some(enum_cb), &mut ctx as *mut FindCtx as LPARAM);
-        let hwnd = ctx.found;
-        if hwnd.is_null() {
-            return;
+        bring_hwnd_to_foreground(ctx.found);
+    }
+}
+
+/// Đưa riêng cửa sổ chọn vùng chụp màn hình (`Screenshot - ZaNeik`) lên trên cùng
+/// mà tuyệt đối không khôi phục hay đè cửa sổ chính ZaNeik lên trước.
+#[cfg(target_os = "windows")]
+fn bring_screenshot_window_to_foreground() {
+    use windows_sys::core::BOOL;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+    };
+
+    struct FindCtx {
+        pid: u32,
+        found: HWND,
+    }
+
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam as *mut FindCtx);
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid != ctx.pid || IsWindowVisible(hwnd) == 0 {
+            return 1;
         }
-        if IsIconic(hwnd) != 0 {
-            ShowWindow(hwnd, SW_RESTORE);
-        } else {
-            ShowWindow(hwnd, SW_SHOW);
+        let mut buf = [0u16; 64];
+        let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if len > 0 {
+            let title = String::from_utf16_lossy(&buf[..len as usize]);
+            if title == "Screenshot - ZaNeik" {
+                ctx.found = hwnd;
+                return 0;
+            }
         }
-        let fg = GetForegroundWindow();
-        let fg_tid = if !fg.is_null() {
-            GetWindowThreadProcessId(fg, core::ptr::null_mut())
-        } else {
-            0
+        1
+    }
+
+    unsafe {
+        let mut ctx = FindCtx {
+            pid: GetCurrentProcessId(),
+            found: core::ptr::null_mut(),
         };
-        let cur_tid = GetCurrentThreadId();
-        let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(fg_tid, cur_tid, 1) != 0;
-        // Kỹ thuật nâng Z-order an toàn (TOPMOST -> NOTOPMOST) để cửa sổ luôn nổi lên trước app khác.
-        SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-        );
-        SetWindowPos(
-            hwnd,
-            HWND_NOTOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-        );
-        BringWindowToTop(hwnd);
-        SetForegroundWindow(hwnd);
-        if attached {
-            AttachThreadInput(fg_tid, cur_tid, 0);
-        }
+        EnumWindows(Some(enum_cb), &mut ctx as *mut FindCtx as LPARAM);
+        bring_hwnd_to_foreground(ctx.found);
     }
 }
 
 #[cfg(not(target_os = "windows"))]
 fn bring_app_window_to_foreground() {}
+
+#[cfg(not(target_os = "windows"))]
+fn bring_screenshot_window_to_foreground() {}
 
 fn open_main_window(
     store: Entity<app::AppStore>,
@@ -253,6 +309,139 @@ fn open_main_window(
     .detach();
 }
 
+#[derive(Default)]
+struct ScreenshotWinSlot {
+    handle: Option<WindowHandle<Root>>,
+    opening: bool,
+    session_id: u64,
+}
+
+/// Đồng bộ cửa sổ editor chụp màn hình toàn màn hình theo `store.screenshot_session`:
+/// mở cửa sổ `zaneik-screenshot` chứa `ScreenshotEditorView` khi có phiên,
+/// đóng cửa sổ khi phiên kết thúc. Đóng cửa sổ (nút X/hệ thống) luôn gọi
+/// `close_screenshot_session` để khôi phục cửa sổ chính nếu chụp ẩn ZaNeik.
+fn sync_screenshot_window(
+    store: &Entity<app::AppStore>,
+    slot: &Rc<RefCell<ScreenshotWinSlot>>,
+    cx: &mut App,
+) {
+    match store.read(cx).screenshot_session.clone() {
+        Some(session) => {
+            {
+                let s = slot.borrow();
+                if s.session_id == session.session_id && (s.handle.is_some() || s.opening) {
+                    return;
+                }
+            }
+            slot.borrow_mut().opening = true;
+            slot.borrow_mut().session_id = session.session_id;
+            let display_bounds = cx
+                .primary_display()
+                .map(|d| d.bounds())
+                .unwrap_or_else(|| {
+                    Bounds::centered(None, ui::zoom::unscaled_window_size(1280.0, 720.0), cx)
+                });
+            let opts = WindowOptions {
+                window_bounds: Some(WindowBounds::Fullscreen(display_bounds)),
+                titlebar: None,
+                window_decorations: Some(WindowDecorations::Client),
+                focus: true,
+                show: true,
+                is_resizable: false,
+                is_minimizable: false,
+                app_id: Some("zaneik-screenshot".to_string()),
+                ..Default::default()
+            };
+            let store_entity = store.clone();
+            let slot_open = slot.clone();
+            let session_open = session.clone();
+            let open_task = cx.open_window(opts, move |window, cx| {
+                window.set_window_title("Screenshot - ZaNeik");
+                let store_close = store_entity.clone();
+                let slot_close = slot_open.clone();
+                window.on_window_should_close(cx, move |_window, cx| {
+                    {
+                        let mut s = slot_close.borrow_mut();
+                        s.handle = None;
+                        s.opening = false;
+                    }
+                    app::screenshot_actions::close_screenshot_session(store_close.clone(), cx);
+                    true
+                });
+                let view = cx.new(|cx| {
+                    ui::screenshot_editor::ScreenshotEditorView::new(
+                        store_entity.clone(),
+                        session_open.clone(),
+                        window,
+                        cx,
+                    )
+                });
+                cx.new(|cx| Root::new(view, window, cx))
+            });
+            let slot_spawn = slot.clone();
+            let store_flag = store.clone();
+            let sid = session.session_id;
+            cx.spawn(async move |cx: &mut AsyncApp| match open_task.await {
+                Ok(handle) => {
+                    let still_open =
+                        store_flag.update(cx, |s, _cx| {
+                            s.screenshot_session
+                                .as_ref()
+                                .is_some_and(|sess| sess.session_id == sid)
+                        });
+                    let mut sl = slot_spawn.borrow_mut();
+                    sl.opening = false;
+                    if still_open {
+                        sl.handle = Some(handle);
+                        drop(sl);
+                        let _ = handle.update(cx, |_, window, _| window.activate_window());
+                        cx.update(|cx| {
+                            cx.activate(true);
+                            bring_screenshot_window_to_foreground();
+                        });
+                    } else {
+                        drop(sl);
+                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    }
+                }
+                Err(err) => {
+                    tracing::error!("Không thể mở cửa sổ editor chụp màn hình: {err:?}");
+                    slot_spawn.borrow_mut().opening = false;
+                    let store_err = store_flag.clone();
+                    cx.update(|cx| {
+                        let lang = store_err.read(cx).lang();
+                        let msg = if lang.is_en() {
+                            "Could not open the screenshot editor."
+                        } else {
+                            "Không mở được trình chỉnh sửa ảnh chụp."
+                        };
+                        store_err.update(cx, |s, cx| {
+                            s.show_toast(msg.to_string(), true, cx);
+                        });
+                        app::screenshot_actions::close_screenshot_session(
+                            store_err.clone(),
+                            cx,
+                        );
+                    });
+                }
+            })
+            .detach();
+        }
+        None => {
+            let handle = {
+                let mut s = slot.borrow_mut();
+                if !s.opening {
+                    s.handle.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(h) = handle {
+                let _ = h.update(cx, |_, window, _| window.remove_window());
+            }
+        }
+    }
+}
 #[cfg(target_os = "linux")]
 const VULKAN_ICD_DIRS: [&str; 2] = ["/etc/vulkan/icd.d", "/usr/share/vulkan/icd.d"];
 
@@ -658,6 +847,17 @@ fn main() {
         let incoming_win: Rc<RefCell<Option<WindowHandle<ui::call_window::IncomingCallWindowView>>>> =
             Rc::new(RefCell::new(None));
         let active_win: Rc<RefCell<Option<WindowHandle<Root>>>> = Rc::new(RefCell::new(None));
+        let screenshot_win: Rc<RefCell<ScreenshotWinSlot>> =
+            Rc::new(RefCell::new(ScreenshotWinSlot::default()));
+        // Đồng bộ cửa sổ editor chụp màn hình theo `store.screenshot_session`.
+        {
+            let ss_store = store.clone();
+            let ss_slot = screenshot_win.clone();
+            cx.observe(&store, move |_, cx| {
+                sync_screenshot_window(&ss_store, &ss_slot, cx);
+            })
+            .detach();
+        }
 
         // Đăng ký bộ lắng nghe mức ứng dụng (sống ngay cả khi cửa sổ chính đang thu gọn xuống khay hệ thống).
         {
@@ -795,6 +995,164 @@ fn main() {
                         snap.clone(),
                         cx,
                     );
+                }
+                app::AppEvent::StartScreenshotCapture { exclude_zaneik } => {
+                    let had_main_win = main_win_sub.borrow().is_some();
+                    let exclude_zaneik = *exclude_zaneik && had_main_win;
+                    if store.read(cx).screenshot_capturing
+                        || store.read(cx).screenshot_session.is_some()
+                    {
+                        return;
+                    }
+                    let scale_hint = match *main_win_sub.borrow() {
+                        Some(h) => h
+                            .update(cx, |_, window, _| window.scale_factor())
+                            .ok()
+                            .filter(|s| s.is_finite() && *s > 0.0)
+                            .unwrap_or(1.0),
+                        None => 1.0,
+                    };
+                    // Khi ZaNeik đang chạy ẩn dưới khay hệ thống (không mở cửa sổ chính),
+                    // coi như không có cuộc trò chuyện nào đang mở.
+                    let target_thread_id = if had_main_win {
+                        let s = store.read(cx);
+                        if s.logged_in {
+                            s.active.clone().filter(|tid| !tid.trim().is_empty())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let lang = store.read(cx).lang();
+                    store.update(cx, |s, cx| {
+                        s.screenshot_capturing = true;
+                        cx.notify();
+                    });
+                    if exclude_zaneik {
+                        if let Some(h) = *main_win_sub.borrow() {
+                            let _ = h.update(cx, |_, window, _| window.minimize_window());
+                        }
+                    }
+                    let sess_gen = store.read(cx).session_gen;
+                    let store_spawn = store.clone();
+                    cx.spawn(async move |cx: &mut AsyncApp| {
+                        if exclude_zaneik {
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_millis(240))
+                                .await;
+                        }
+                        let result =
+                            app::spawn_bg(system::screenshot::capture_screen(scale_hint)).await;
+                        match result {
+                            Ok(Ok(captured)) => {
+                                // Dựng preview GPU ở nền (spawn_blocking): ảnh
+                                // lớn phải resize + chuyển BGRA ngoài luồng UI.
+                                let (cap_w, cap_h) = (captured.width, captured.height);
+                                let rgba_for_preview = captured.rgba.clone();
+                                let bg_preview = app::spawn_bg(async move {
+                                    tokio::task::spawn_blocking(move || {
+                                        if cap_w.max(cap_h) > 4096 {
+                                            let scale =
+                                                4096.0 / cap_w.max(cap_h) as f32;
+                                            let nw = ((cap_w as f32 * scale).round()
+                                                as u32)
+                                                .max(1);
+                                            let nh = ((cap_h as f32 * scale).round()
+                                                as u32)
+                                                .max(1);
+                                            let raw = image::imageops::resize(
+                                                &rgba_for_preview,
+                                                nw,
+                                                nh,
+                                                image::imageops::FilterType::Triangle,
+                                            )
+                                            .into_raw();
+                                            app::media_cache::render_image_from_rgba(
+                                                nw, nh, raw,
+                                            )
+                                        } else {
+                                            app::media_cache::render_image_from_rgba(
+                                                cap_w,
+                                                cap_h,
+                                                rgba_for_preview.into_raw(),
+                                            )
+                                        }
+                                    })
+                                    .await
+                                })
+                                .await
+                                .ok()
+                                .and_then(Result::ok)
+                                .flatten();
+                                let discarded = store_spawn.update(cx, |s, cx| {
+                                    if s.app_lock.locked() || s.session_gen != sess_gen {
+                                        s.screenshot_capturing = false;
+                                        cx.notify();
+                                        return true;
+                                    }
+                                    s.screenshot_seq = s.screenshot_seq.wrapping_add(1);
+                                    let session_id = s.screenshot_seq;
+                                    s.screenshot_session = Some(app::ScreenshotSession {
+                                        session_id,
+                                        session_gen: sess_gen,
+                                        screen: std::sync::Arc::new(captured),
+                                        bg_preview,
+                                        exclude_zaneik,
+                                        target_thread_id,
+                                    });
+                                    s.screenshot_capturing = false;
+                                    cx.notify();
+                                    false
+                                });
+                                if discarded && exclude_zaneik {
+                                    store_spawn.update(cx, |_, cx| {
+                                        cx.emit(app::AppEvent::FocusMainWindow);
+                                    });
+                                }
+                            }
+                            Ok(Err(system::screenshot::CaptureError::Cancelled)) => {
+                                store_spawn.update(cx, |s, cx| {
+                                    s.screenshot_capturing = false;
+                                    cx.notify();
+                                });
+                                if exclude_zaneik {
+                                    store_spawn.update(cx, |_, cx| {
+                                        cx.emit(app::AppEvent::FocusMainWindow);
+                                    });
+                                }
+                            }
+                            Ok(Err(err)) => {
+                                let msg = err.user_message(lang);
+                                store_spawn.update(cx, |s, cx| {
+                                    s.screenshot_capturing = false;
+                                    s.show_toast(msg, true, cx);
+                                });
+                                if exclude_zaneik {
+                                    store_spawn.update(cx, |_, cx| {
+                                        cx.emit(app::AppEvent::FocusMainWindow);
+                                    });
+                                }
+                            }
+                            Err(join_err) => {
+                                store_spawn.update(cx, |s, cx| {
+                                    s.screenshot_capturing = false;
+                                    let msg = if lang.is_en() {
+                                        format!("Screenshot task failed: {join_err}")
+                                    } else {
+                                        format!("Tác vụ chụp màn hình lỗi: {join_err}")
+                                    };
+                                    s.show_toast(msg, true, cx);
+                                });
+                                if exclude_zaneik {
+                                    store_spawn.update(cx, |_, cx| {
+                                        cx.emit(app::AppEvent::FocusMainWindow);
+                                    });
+                                }
+                            }
+                        }
+                    })
+                    .detach();
                 }
                 _ => {}
             })

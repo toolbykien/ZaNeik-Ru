@@ -755,6 +755,22 @@ fn parse_labels_value(v: &Value) -> LabelState {
     LabelState { version, labels }
 }
 
+/// Trích hash PIN MD5 cấp tài khoản từ phản hồi `hiddenconvers/get-all`
+/// (trường `pin`, hoặc lồng `/data/pin`): trim + lowercase, chỉ nhận chuỗi
+/// đúng 32 ký tự hex hợp lệ.
+pub(crate) fn extract_hidden_pin_hash(v: &Value) -> Option<String> {
+    let raw = v
+        .get("pin")
+        .or_else(|| v.pointer("/data/pin"))
+        .and_then(|x| x.as_str())?;
+    let lowered = raw.trim().to_ascii_lowercase();
+    if lowered.len() == 32 && lowered.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(lowered)
+    } else {
+        None
+    }
+}
+
 fn extract_id_list(v: &Value, keys: &[&str]) -> Vec<String> {
     let mut out = Vec::new();
     let collect_arr = |arr: &[Value], out: &mut Vec<String>| {
@@ -1015,9 +1031,20 @@ async fn threads_inner() -> Result<Vec<Thread>, String> {
         }
         out
     });
-    let parsed_hidden: Option<Vec<String>> = hidden_res
-        .ok()
-        .map(|v| extract_id_list(&v, &["threads", "hidden_convers", "conversations", "data"]));
+    let (parsed_hidden, parsed_hidden_pin): (Option<Vec<String>>, Option<String>) =
+        match hidden_res {
+            Ok(v) => {
+                let pin = extract_hidden_pin_hash(&v);
+                (
+                    Some(extract_id_list(
+                        &v,
+                        &["threads", "hidden_convers", "conversations", "data"],
+                    )),
+                    pin,
+                )
+            }
+            Err(_) => (None, None),
+        };
     let parsed_archived: Option<Vec<String>> = archived_res
         .ok()
         .map(|v| extract_id_list(&v, &["ids", "items", "conversations", "threads", "data"]));
@@ -1056,9 +1083,6 @@ async fn threads_inner() -> Result<Vec<Thread>, String> {
     if pins_ok {
         core().sync_pinned_flags(&pin_ids);
     }
-    if hidden_ok {
-        core().db.sync_hidden_flags(&hidden_ids);
-    }
     if archived_ok {
         core().db.sync_archived_ids(&archived_ids);
     }
@@ -1089,6 +1113,13 @@ async fn threads_inner() -> Result<Vec<Thread>, String> {
             }
         }
     };
+    // Đồng bộ cờ hidden + PIN server vào SQLite TRƯỚC khi nạp `local_pin_ids`
+    // để lượt đầu tiên đã có `pin_protected` đúng cho hội thoại ẩn từ mobile
+    // (#190) và gỡ cờ cũ của hội thoại đã bỏ ẩn trên mobile (#191). Chỉ khi
+    // API hidden thành công — lỗi tạm thời giữ nguyên fallback cache.
+    if hidden_ok {
+        core().sync_hidden_flags(&hidden_ids, parsed_hidden_pin.as_deref());
+    }
     // Mật mã ẩn cục bộ (4 chữ số): hội thoại ẩn có mật mã mới hiện ở search.
     let local_pin_ids: std::collections::HashSet<String> = core()
         .thread_pin_ids()
@@ -1114,12 +1145,12 @@ async fn threads_inner() -> Result<Vec<Thread>, String> {
                     }
                 }
             }
-            if hidden_ids.iter().any(|h| h == &t.id) {
-                t.hidden = true;
+            if hidden_ok {
+                // Danh sách server là chân lý: kể cả trường hợp gỡ ẩn (xoá
+                // `hidden=true` cũ từ cache) lẫn đặt ẩn.
+                t.hidden = hidden_ids.iter().any(|h| h == &t.id);
             }
-            if local_pin_ids.contains(&t.id) {
-                t.pin_protected = true;
-            }
+            t.pin_protected = t.hidden && local_pin_ids.contains(&t.id);
             if archived_ids.iter().any(|a| a == &t.id) {
                 t.archived = true;
             }
@@ -10172,6 +10203,25 @@ mod tests {
             "content": row["content"].clone(),
         }));
         assert!(recalled.quote.is_none());
+    }
+
+    #[test]
+    fn extract_hidden_pin_hash_reads_top_or_nested_and_rejects_invalid() {
+        // MD5 của "123456" — chỉ là dữ liệu mẫu 32-hex hợp lệ.
+        let md5 = "e10adc3949ba59abbe56e057f20f883e";
+        assert_eq!(
+            extract_hidden_pin_hash(&json!({ "pin": md5, "threads": [] })).as_deref(),
+            Some(md5)
+        );
+        assert_eq!(
+            extract_hidden_pin_hash(&json!({ "data": { "pin": md5.to_uppercase() } })).as_deref(),
+            Some(md5),
+            "nested /data/pin + lowercase"
+        );
+        assert_eq!(extract_hidden_pin_hash(&json!({ "pin": "" })), None);
+        assert_eq!(extract_hidden_pin_hash(&json!({ "pin": "0" })), None);
+        assert_eq!(extract_hidden_pin_hash(&json!({ "pin": "khong-phai-hex" })), None);
+        assert_eq!(extract_hidden_pin_hash(&json!({ "threads": [] })), None);
     }
 
     #[test]

@@ -3356,6 +3356,10 @@ impl AppCore {
         // Cờ ẩn cục bộ chỉ ghi khi server đã xác nhận (để UI khớp mọi thiết bị).
         self.db
             .set_conversation_flags(thread_id, Some(hidden), None, None, None);
+        if !hidden {
+            // Bỏ ẩn: hội thoại không còn khoá PIN cục bộ nữa.
+            self.db.set_conversation_pin(thread_id, None);
+        }
         Ok(r)
     }
 
@@ -3388,6 +3392,10 @@ impl AppCore {
         .await
         .map_err(|e| e.to_string())?;
         check_zalo_ec(&resp, "Đặt mã ẩn trò chuyện")?;
+        // Lưu MD5 vừa đặt làm mốc server hiện tại để `sync_hidden_flags` kế
+        // tiếp không tưởng nhầm là PIN đổi từ thiết bị khác (và không hạ cấp
+        // Argon2id vừa đặt trên các dòng đã mở khoá).
+        self.db.set_setting("server_hidden_pin_md5", &pin_md5);
         Ok(resp)
     }
 
@@ -3464,6 +3472,13 @@ impl AppCore {
         }
         self.db.set_conversation_pin(thread_id, pin);
         Ok(())
+    }
+
+    /// Đồng bộ cờ `hidden` + PIN MD5 cấp tài khoản từ server vào SQLite
+    /// (xem `Db::sync_hidden_flags`): bỏ ẩn các hội thoại đã bỏ ẩn trên thiết
+    /// bị khác (#191) và gán PIN server cho hội thoại ẩn chưa có PIN (#190).
+    pub fn sync_hidden_flags(&self, hidden_ids: &[String], server_pin_md5: Option<&str>) {
+        self.db.sync_hidden_flags(hidden_ids, server_pin_md5);
     }
 
     /// Danh sách id hội thoại đã đặt mật mã (cho `Thread.pin_protected`).
@@ -8931,8 +8946,10 @@ pub(crate) fn merge_thread_sources(
             .unwrap_or("")
             .to_string();
         let r = reg.get(id.as_str());
-        let hidden = t.get("hidden").and_then(Value::as_bool).unwrap_or(false)
-            || r.map(|x| x.hidden).unwrap_or(false);
+        // Registry (đã được `sync_hidden_flags` đối chiếu với server) là chân
+        // lý khi có dòng: tránh giữ `hidden=true` cũ sau khi đã bỏ ẩn (#191).
+        let api_hidden = t.get("hidden").and_then(Value::as_bool).unwrap_or(false);
+        let hidden = r.map(|x| x.hidden).unwrap_or(api_hidden);
         t["hidden"] = json!(hidden);
         let Some(r) = r else { continue };
         if r.muted {
@@ -9466,10 +9483,26 @@ fn ingest_preload_messages_blocking(
         if thread.is_empty() || thread == "0" {
             continue;
         }
+        let msg_type = s("msgType");
+        let ts = s("ts").parse::<i64>().unwrap_or(0);
+        let mid = ["msgId", "globalMsgId", "realMsgId"]
+            .into_iter()
+            .map(s)
+            .find(|id| !id.trim().is_empty() && id.trim() != "0")
+            .unwrap_or_default();
+        let cid = s("cliMsgId");
+        let mid_opt = (!mid.is_empty()).then_some(mid.as_str());
+        let cid_opt = (!cid.is_empty()).then_some(cid.as_str());
+        // Ignore replay before computing unread counts or scheduling catch-up work.
+        if msg_type != "chat.delete"
+            && (core.db.is_message_deleted(&thread, mid_opt, cid_opt, ts)
+                || core.db.is_message_trashed_or_hidden(&thread, mid_opt, cid_opt, ts))
+        {
+            continue;
+        }
         if key_is_group && !discovered_groups.iter().any(|g| g == &thread) {
             discovered_groups.push(thread.clone());
         }
-        let msg_type = s("msgType");
         let mentions_val = extract_mentions_from_msg(m);
         let content = embed_oa_extras_in_content(
             embed_meta_in_content(
@@ -9491,7 +9524,6 @@ fn ingest_preload_messages_blocking(
         if text.trim().is_empty() {
             text = media_label(&msg_type).to_string();
         }
-        let ts = s("ts").parse::<i64>().unwrap_or(0);
         let count = m
             .pointer("/paramsExt/countUnread")
             .and_then(|x| x.as_i64())
@@ -9515,16 +9547,6 @@ fn ingest_preload_messages_blocking(
             }
         }
         if !text.is_empty() && ts > 0 {
-            let mid = {
-                let m1 = s("msgId");
-                if !m1.is_empty() {
-                    m1
-                } else {
-                    let m2 = s("globalMsgId");
-                    if !m2.is_empty() { m2 } else { s("realMsgId") }
-                }
-            };
-            let cid = s("cliMsgId");
             let me = from == me_uid || from == "0";
             if from == "0" && to.is_empty() {
                 continue;
@@ -9566,13 +9588,6 @@ fn ingest_preload_messages_blocking(
                         );
                     }
                 }
-                continue;
-            }
-            let mid_opt = if mid.is_empty() { None } else { Some(mid.as_str()) };
-            let cid_opt = if cid.is_empty() { None } else { Some(cid.as_str()) };
-            if core.db.is_message_deleted(&thread, mid_opt, cid_opt, ts)
-                || core.db.is_message_trashed_or_hidden(&thread, mid_opt, cid_opt, ts)
-            {
                 continue;
             }
             if msg_type == "chat.undo" {
@@ -9704,6 +9719,9 @@ fn ingest_preload_messages_blocking(
                             updated_at = excluded.updated_at",
                     ) {
                         for (tid, label, mtype, ts, mid, cid, _) in &conv_last_ops {
+                            if core.db.is_message_deleted(tid, Some(mid), Some(cid), *ts) {
+                                continue;
+                            }
                             let _ = upd_last.execute(rusqlite::params![
                                 tid.trim(),
                                 label.trim(),
@@ -10776,6 +10794,71 @@ mod tests {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let core = crate::core::AppCore::new(dir.clone(), tx).expect("AppCore::new");
         (core, dir)
+    }
+
+    #[test]
+    fn thread_delete_drops_stale_preload_after_reopen_without_dropping_new_message() {
+        let (core, dir) = temp_core("delete-preload");
+        let account = "1001";
+        let tid = "2001";
+        let replay = |core: &AppCore, mid: &str, cid: &str, text: &str| {
+            let guard = core.session_guard_for_uid(account.into());
+            ingest_preload_messages_blocking(
+                core,
+                &guard,
+                account,
+                &Default::default(),
+                vec![(
+                    json!({
+                        "uidFrom": tid,
+                        "idTo": account,
+                        "msgId": mid,
+                        "cliMsgId": cid,
+                        "msgType": "webchat",
+                        "content": text,
+                        "ts": 1000,
+                        "paramsExt": {"countUnread": 1},
+                    }),
+                    false,
+                    false,
+                )],
+            )
+            .expect("fixture session is current")
+        };
+        core.db.switch_account(&dir, account).unwrap();
+        assert!(replay(&core, "100", "c100", "old").1.contains_key(tid));
+        let cutoff = core.db.thread_delete_cutoff(tid).unwrap();
+        core.db
+            .delete_thread_local(tid, cutoff, core.db.current_db_gen())
+            .unwrap();
+        drop(core);
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let core = AppCore::new(dir.clone(), tx).unwrap();
+        core.db.switch_account(&dir, account).unwrap();
+        assert!(!core.db.is_message_deleted("2002", Some("100"), Some("c100"), 1000));
+        let old = replay(&core, "100", "c100", "old");
+        assert!(!old.0.contains(tid) && !old.1.contains_key(tid) && !old.4);
+        assert!(core.db.conversations().iter().all(|c| c.id != tid));
+        assert!(core.db.history(tid, None, None, 10).unwrap().is_empty());
+
+        let fresh = replay(&core, "101", "c101", "new");
+        assert!(fresh.0.contains(tid) && fresh.1.contains_key(tid));
+        let old_again = replay(&core, "100", "c100", "old");
+        assert!(!old_again.0.contains(tid) && !old_again.1.contains_key(tid) && !old_again.4);
+        let history = core.db.history(tid, None, None, 10).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0]["msgId"], "101");
+        let conv = core
+            .db
+            .conversations()
+            .into_iter()
+            .find(|c| c.id == tid)
+            .unwrap();
+        assert_eq!(conv.last_msg_id, "101");
+
+        drop(core);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -13089,6 +13172,53 @@ mod live_debug_tests {
             upgraded_hash.starts_with("argon2id$"),
             "PIN MD5 cũ phải được nâng cấp lên Argon2id: {upgraded_hash}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_hidden_flags_enables_server_pin_verify_upgrade_and_unhide() {
+        let dir = std::env::temp_dir().join(format!(
+            "zalo-app-chat-hidden-sync-test-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let core = AppCore::new(dir.clone(), tx).expect("AppCore::new");
+        core.db
+            .switch_account(&dir, "1000777")
+            .expect("switch_account");
+        let md5_2580 = format!("{:x}", md5::compute(b"2580"));
+        let md5_9999 = format!("{:x}", md5::compute(b"9999"));
+
+        // Đồng bộ ẩn từ mobile kèm PIN server: nhập đúng PIN 4 số phải khớp
+        // (#190), sai PIN bị từ chối fail-closed, và tự nâng cấp lên Argon2id.
+        core.sync_hidden_flags(&["t_hidden1".to_string()], Some(&md5_2580));
+        assert!(core.thread_pin_ids().iter().any(|id| id == "t_hidden1"));
+        assert!(!core.verify_thread_pin("t_hidden1", "0000"));
+        assert!(core.verify_thread_pin("t_hidden1", "2580"));
+        let (_, upgraded_hash) = core
+            .db
+            .conversation_pin("t_hidden1")
+            .expect("pin sau nâng cấp");
+        assert!(
+            upgraded_hash.starts_with("argon2id$"),
+            "PIN server MD5 phải được nâng cấp lên Argon2id: {upgraded_hash}"
+        );
+        // Sync lại cùng PIN server không được hạ cấp Argon2id vừa nâng cấp.
+        core.sync_hidden_flags(&["t_hidden1".to_string()], Some(&md5_2580));
+        assert!(core.verify_thread_pin("t_hidden1", "2580"));
+
+        // Đổi PIN trên mobile: PIN cũ bị từ chối, PIN mới khớp.
+        core.sync_hidden_flags(&["t_hidden1".to_string()], Some(&md5_9999));
+        assert!(!core.verify_thread_pin("t_hidden1", "2580"));
+        assert!(core.verify_thread_pin("t_hidden1", "9999"));
+
+        // Bỏ ẩn trên mobile (#191): hidden=false, hết PIN, verify fail-closed.
+        core.sync_hidden_flags(&[], None);
+        assert!(!core.db.is_conversation_hidden("t_hidden1").unwrap_or(true));
+        assert!(!core.thread_pin_ids().iter().any(|id| id == "t_hidden1"));
+        assert!(!core.verify_thread_pin("t_hidden1", "9999"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

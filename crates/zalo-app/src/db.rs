@@ -39,6 +39,8 @@ pub struct ThreadInteractionStat {
 pub(crate) struct ThreadDeleteCutoff {
     row_id: i64,
     preview_ts: i64,
+    preview_mid: String,
+    preview_cid: String,
 }
 
 #[derive(Clone)]
@@ -249,6 +251,24 @@ fn build_fts5_query(query: &str) -> Option<String> {
 }
 
 const MAX_DELETED_TOMBSTONES: usize = 10_000;
+
+// Conversation deletion must match a known message, not a timestamp: two
+// distinct messages can arrive at exactly the same time.
+fn thread_tombstone_keys<'a>(
+    tid: &'a str,
+    mid: Option<&'a str>,
+    cid: Option<&'a str>,
+) -> impl Iterator<Item = String> + 'a {
+    let tid = tid.trim();
+    [
+        ("mid", valid_msg_id(mid)),
+        ("cid", valid_msg_id(cid)),
+    ]
+    .into_iter()
+    .filter_map(move |(kind, id)| {
+        id.map(|id| format!("thread-delete:{}:{tid}:{kind}:{id}", tid.len()))
+    })
+}
 
 fn next_tombstone_clock_us() -> i64 {
     static LAST_US: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
@@ -1713,13 +1733,6 @@ impl Db {
             }
         }
 
-        let deleted_snapshot: std::collections::HashSet<String> = self
-            .deleted_ids
-            .lock()
-            .ok()
-            .map(|g| g.clone())
-            .unwrap_or_default();
-
         // Chia nhỏ 500 dòng/transaction để mỗi lần giữ Mutex DB chỉ tốn ~1–3ms,
         // giúp UI đọc hội thoại/tin nhắn mượt mà ngay cả khi sync hàng trăm nghìn tin ở nền.
         const SUB_CHUNK: usize = 500;
@@ -1842,10 +1855,7 @@ impl Db {
                     }
                     let clean_mid = valid_msg_id(r.msg_id.as_deref());
                     let clean_cid = valid_msg_id(r.cli_msg_id.as_deref());
-                    let is_tombstoned = !deleted_snapshot.is_empty()
-                        && (clean_mid.is_some_and(|m| deleted_snapshot.contains(m))
-                            || clean_cid.is_some_and(|c| deleted_snapshot.contains(c))
-                            || (r.ts > 0 && deleted_snapshot.contains(&format!("ts:{tid}:{}", r.ts))));
+                    let is_tombstoned = self.is_message_deleted(tid, clean_mid, clean_cid, r.ts);
                     if clean_mid.is_some_and(|m| batch_delete_ids.contains(m))
                         || clean_cid.is_some_and(|c| batch_delete_ids.contains(c))
                         || is_tombstoned
@@ -2076,7 +2086,14 @@ impl Db {
                             rusqlite::params![tid],
                         );
                     }
-                    if c.last_ts > 0 {
+                    if c.last_ts > 0
+                        && !self.is_message_deleted(
+                            tid,
+                            Some(&c.last_msg_id),
+                            Some(&c.last_cli_msg_id),
+                            c.last_ts,
+                        )
+                    {
                         let _ = tx.execute(
                             "UPDATE conversations SET
                                 last_text = CASE WHEN ?2 >= last_ts AND trim(?3) != '' THEN ?3 ELSE last_text END,
@@ -3074,6 +3091,10 @@ fn merge_call_content(old: &str, new: &str) -> String {
         let Ok(conn) = self.lock() else {
             return false;
         };
+        // A conversation deletion may have committed while waiting for the writer.
+        if self.is_message_deleted(thread_id, clean_mid, clean_cid, ts) {
+            return false;
+        }
 
         let maybe_upgrade_sender =
             |conn: &rusqlite::Connection, row_id: i64, new_sender: &str, new_uid: &str| -> bool {
@@ -3632,7 +3653,7 @@ fn merge_call_content(old: &str, new: &str) -> String {
                 return true;
             }
         }
-        false
+        thread_tombstone_keys(thread_id, msg_id, cli_msg_id).any(|key| dg.contains(&key))
     }
 
     /// Kiểm tra O(1) trên RAM xem tin có đang bị chuyển vào thùng rác hoặc ẩn cục bộ không
@@ -5574,6 +5595,9 @@ fn merge_call_content(old: &str, new: &str) -> String {
             }
         };
         let Ok(conn) = self.lock() else { return };
+        if self.is_message_deleted(id, Some(msg_id), Some(cli_msg_id), ts) {
+            return;
+        }
         let now = now_seconds();
         let _ = conn.execute(
             "INSERT INTO conversations (id, conv_type, last_text, last_msg_type, last_ts, last_msg_id, last_cli_msg_id, updated_at)
@@ -5931,12 +5955,16 @@ fn merge_call_content(old: &str, new: &str) -> String {
         self.with_read(|conn| {
             conn.query_row(
                 "SELECT COALESCE((SELECT MAX(id) FROM messages), 0),
-                        COALESCE((SELECT last_ts FROM conversations WHERE id = ?1), 0)",
+                        COALESCE((SELECT last_ts FROM conversations WHERE id = ?1), 0),
+                        COALESCE((SELECT last_msg_id FROM conversations WHERE id = ?1), ''),
+                        COALESCE((SELECT last_cli_msg_id FROM conversations WHERE id = ?1), '')",
                 [tid],
                 |r| {
                     Ok(ThreadDeleteCutoff {
                         row_id: r.get(0)?,
                         preview_ts: r.get(1)?,
+                        preview_mid: r.get(2)?,
+                        preview_cid: r.get(3)?,
                     })
                 },
             )
@@ -5958,6 +5986,55 @@ fn merge_call_content(old: &str, new: &str) -> String {
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
+        // Retain exact IDs for recent deleted messages and for the old preview, even
+        // when the preview has no corresponding history row. Share the existing
+        // bounded, per-account tombstone store.
+        let mut keys = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT msg_id, cli_msg_id FROM (
+                         SELECT id, msg_id, cli_msg_id FROM messages
+                         WHERE thread_id = ?1 AND id <= ?2
+                           AND (COALESCE(msg_id, '') NOT IN ('', '0') OR
+                                COALESCE(cli_msg_id, '') NOT IN ('', '0'))
+                         ORDER BY id DESC LIMIT ?3
+                     ) ORDER BY id",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(
+                    rusqlite::params![tid, cutoff.row_id, (MAX_DELETED_TOMBSTONES / 2) as i64],
+                    |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)),
+                )
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                let (mid, cid) = row.map_err(|e| e.to_string())?;
+                keys.extend(thread_tombstone_keys(tid, mid.as_deref(), cid.as_deref()));
+            }
+        }
+        keys.extend(thread_tombstone_keys(
+            tid,
+            Some(&cutoff.preview_mid),
+            Some(&cutoff.preview_cid),
+        ));
+        if !keys.is_empty() {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO deleted_tombstones (tomb_key, deleted_at) VALUES (?1, ?2)
+                 ON CONFLICT(tomb_key) DO UPDATE SET deleted_at = excluded.deleted_at",
+            ).map_err(|e| e.to_string())?;
+            for key in &keys {
+                stmt.execute(rusqlite::params![key, next_tombstone_clock_us()])
+                    .map_err(|e| e.to_string())?;
+            }
+            tx.execute(
+                "DELETE FROM deleted_tombstones WHERE tomb_key IN (
+                     SELECT tomb_key FROM deleted_tombstones ORDER BY deleted_at DESC
+                     LIMIT -1 OFFSET ?1
+                 )",
+                [MAX_DELETED_TOMBSTONES as i64],
+            ).map_err(|e| e.to_string())?;
+        }
         tx.execute(
             "DELETE FROM messages WHERE thread_id = ?1 AND id <= ?2",
             rusqlite::params![tid, cutoff.row_id],
@@ -5969,7 +6046,13 @@ fn merge_call_content(old: &str, new: &str) -> String {
             rusqlite::params![tid, cutoff.preview_ts],
         )
         .map_err(|e| e.to_string())?;
-        tx.commit().map_err(|e| e.to_string())
+        tx.commit().map_err(|e| e.to_string())?;
+        if !keys.is_empty() {
+            if let Ok(mut deleted) = self.deleted_ids.lock() {
+                *deleted = load_deleted_ids_from_conn(&conn);
+            }
+        }
+        Ok(())
     }
 
     /// Cờ trạng thái hội thoại (ẩn/tắt thông báo/ghim/số chưa đọc). `None`
@@ -6083,44 +6166,6 @@ fn merge_call_content(old: &str, new: &str) -> String {
         let _ = tx.commit();
     }
 
-    /// Đồng bộ cờ `hidden` trong DB với danh sách hội thoại ẩn chính thức từ server (`hiddenconvers`),
-    /// giúp trạng thái tin nhắn ẩn & màu kính lúp tìm kiếm chính xác ngay từ khung hình đầu khi mở app.
-    pub fn sync_hidden_flags(&self, hidden_ids: &[String]) {
-        let mut clean: Vec<String> = Vec::new();
-        for raw in hidden_ids {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() || trimmed == "0" {
-                continue;
-            }
-            if !clean.iter().any(|x| x == trimmed) {
-                clean.push(trimmed.to_string());
-            }
-        }
-        let Ok(mut conn) = self.lock() else { return };
-        let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        else {
-            return;
-        };
-        let _ = tx.execute("UPDATE conversations SET hidden = 0 WHERE hidden != 0", []);
-        if !clean.is_empty() {
-            if let Ok(mut stmt) =
-                tx.prepare_cached("UPDATE conversations SET hidden = 1 WHERE id = ?1")
-            {
-                for id in &clean {
-                    let _ = stmt.execute(rusqlite::params![id]);
-                }
-            }
-        }
-        if let Ok(json_str) = serde_json::to_string(&clean) {
-            let _ = tx.execute(
-                "INSERT INTO settings (key, value) VALUES ('server_hidden_ids', ?1)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                rusqlite::params![json_str],
-            );
-        }
-        let _ = tx.commit();
-    }
-
     /// Tập các thread ID đang ẩn lưu tại `settings["server_hidden_ids"]`.
     pub fn server_hidden_ids(&self) -> std::collections::HashSet<String> {
         let Some(raw) = self.setting("server_hidden_ids") else {
@@ -6224,6 +6269,107 @@ fn merge_call_content(old: &str, new: &str) -> String {
         Some(set)
     }
 
+    /// Chuẩn hoá hash PIN MD5 cấp tài khoản từ server (`hiddenconvers/get-all`):
+    /// trim + lowercase, chỉ nhận đúng 32 ký tự hex (bỏ qua rỗng / `"0"` / sai dạng).
+    fn normalize_server_pin_md5(pin: Option<&str>) -> Option<String> {
+        let lowered = pin?.trim().to_ascii_lowercase();
+        if lowered.len() == 32 && lowered.bytes().all(|b| b.is_ascii_hexdigit()) {
+            Some(lowered)
+        } else {
+            None
+        }
+    }
+
+    /// Đồng bộ cờ `hidden` trong DB với danh sách chính thức từ server
+    /// (`/api/hiddenconvers/get-all`), trong 1 transaction duy nhất:
+    /// - Bước A (#191): gỡ `hidden=1` cũ của mọi hội thoại đã được bỏ ẩn trên
+    ///   thiết bị khác, đặt `hidden=1` cho danh sách server, và xoá sạch PIN
+    ///   cục bộ của các hội thoại không còn ẩn.
+    /// - Bước B (#190): lưu hash PIN MD5 cấp tài khoản từ server vào
+    ///   `settings["server_hidden_pin_md5"]` và gán (`pin_salt=''`,
+    ///   `pin_hash=<md5>`) cho hội thoại ẩn chưa có PIN cục bộ; khi PIN server
+    ///   thay đổi thì gán lại cho toàn bộ hội thoại ẩn. Nhờ
+    ///   `vault::verify_pin_hash("", md5, pin)` nên lần nhập đúng PIN đầu tiên
+    ///   sẽ tự nâng cấp dòng đó lên Argon2id.
+    pub fn sync_hidden_flags(&self, hidden_ids: &[String], server_pin_md5: Option<&str>) {
+        let mut clean_ids: Vec<String> = Vec::with_capacity(hidden_ids.len());
+        let mut seen = std::collections::HashSet::new();
+        for raw in hidden_ids {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed == "0" {
+                continue;
+            }
+            let stripped = trimmed
+                .strip_prefix('u')
+                .or_else(|| trimmed.strip_prefix('g'))
+                .filter(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+                .unwrap_or(trimmed);
+            if !stripped.is_empty() && stripped != "0" && seen.insert(stripped.to_string()) {
+                clean_ids.push(stripped.to_string());
+            }
+        }
+        let Ok(mut conn) = self.lock() else { return };
+        let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        else {
+            return;
+        };
+        let prev_server_pin: Option<String> = tx
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'server_hidden_pin_md5'",
+                [],
+                |r| r.get(0),
+            )
+            .ok();
+        let next_server_pin = Self::normalize_server_pin_md5(server_pin_md5);
+        // Bước A: server là chân lý cho cờ hidden.
+        let _ = tx.execute("UPDATE conversations SET hidden = 0 WHERE hidden != 0", []);
+        if !clean_ids.is_empty() {
+            let now = now_seconds();
+            if let Ok(mut stmt) = tx.prepare_cached(
+                "INSERT INTO conversations (id, hidden, updated_at) VALUES (?1, 1, ?2)
+                 ON CONFLICT(id) DO UPDATE SET hidden = 1, updated_at = excluded.updated_at",
+            ) {
+                for id in &clean_ids {
+                    let _ = stmt.execute(rusqlite::params![id, now]);
+                }
+            }
+        }
+        let _ = tx.execute(
+            "UPDATE conversations SET pin_salt = '', pin_hash = ''
+             WHERE hidden = 0 AND (COALESCE(pin_hash, '') != '' OR COALESCE(pin_salt, '') != '')",
+            [],
+        );
+        if let Ok(json_str) = serde_json::to_string(&clean_ids) {
+            let _ = tx.execute(
+                "INSERT INTO settings (key, value) VALUES ('server_hidden_ids', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                rusqlite::params![json_str],
+            );
+        }
+        // Bước B: PIN server cấp tài khoản cho các hội thoại đang ẩn.
+        if let Some(ref new_md5) = next_server_pin {
+            let _ = tx.execute(
+                "INSERT INTO settings (key, value) VALUES ('server_hidden_pin_md5', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                rusqlite::params![new_md5],
+            );
+            let pin_changed = prev_server_pin.as_deref() != Some(new_md5.as_str());
+            if pin_changed {
+                let _ = tx.execute(
+                    "UPDATE conversations SET pin_salt = '', pin_hash = ?1 WHERE hidden = 1",
+                    rusqlite::params![new_md5],
+                );
+            } else {
+                let _ = tx.execute(
+                    "UPDATE conversations SET pin_salt = '', pin_hash = ?1
+                     WHERE hidden = 1 AND COALESCE(pin_hash, '') = ''",
+                    rusqlite::params![new_md5],
+                );
+            }
+        }
+        let _ = tx.commit();
+    }
+
     /// Tên hiển thị đã lưu trong `conversations.name` cho `thread_id`,
     /// bỏ qua chuỗi rỗng hoặc ID thô (uid số thuần / globalId 32 ký tự).
     pub fn conversation_name(&self, thread_id: &str) -> Option<String> {
@@ -6305,7 +6451,17 @@ fn merge_call_content(old: &str, new: &str) -> String {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             }) {
                 Ok((salt, hash)) => {
-                    if !salt.trim().is_empty() && !hash.trim().is_empty() {
+                    let salt_trimmed = salt.trim();
+                    let hash_trimmed = hash.trim();
+                    // [CRIT-05] fail-closed: cần hash không rỗng; salt rỗng chỉ
+                    // hợp lệ khi hash là MD5 32-hex cấp tài khoản từ server
+                    // (`sync_hidden_flags` Bước B, `pin_salt=''` + `pin_hash=<md5>`)
+                    // để `vault::verify_pin_hash("", md5, pin)` xác thực được.
+                    let has_salted_hash = !salt_trimmed.is_empty() && !hash_trimmed.is_empty();
+                    let has_server_md5 = salt_trimmed.is_empty()
+                        && hash_trimmed.len() == 32
+                        && hash_trimmed.bytes().all(|b| b.is_ascii_hexdigit());
+                    if has_salted_hash || has_server_md5 {
                         Ok(Some((salt, hash)))
                     } else {
                         Ok(None)
@@ -9825,6 +9981,7 @@ mod tests {
             .delete_thread_local("oa1", cutoff, db.current_db_gen())
             .unwrap_err();
         assert!(err.contains("cannot remove preview"));
+        assert!(!db.is_message_deleted("oa1", Some("100"), None, 1000));
         assert_eq!(db.history("oa1", None, None, 10).unwrap().len(), 1);
         assert_eq!(db.conversations()[0].last_msg_id, "100");
     }
@@ -10941,6 +11098,65 @@ mod tests {
         assert!(server_muted.contains("g_muted"));
         assert!(server_muted.contains("g_unknown"));
         assert!(!server_muted.contains("1000001"));
+    }
+
+    #[test]
+    fn sync_hidden_flags_unhides_on_server_and_clears_local_pin() {
+        let dir = TempDir::new("hidden-unhide");
+        let db = Db::open(&dir.0).expect("open db");
+        db.remember_conversation("1002001", "An", "", "user");
+        db.set_conversation_flags("1002001", Some(true), None, None, None);
+        db.set_conversation_pin("1002001", Some("2580"));
+        assert!(db.is_conversation_hidden("1002001").unwrap_or(false));
+        assert!(db.conversation_pin_ids().iter().any(|id| id == "1002001"));
+
+        // Bỏ ẩn trên điện thoại: server không còn trả thread này nữa.
+        db.sync_hidden_flags(&[], None);
+
+        assert!(!db.is_conversation_hidden("1002001").unwrap_or(true));
+        let row = db
+            .conversations()
+            .into_iter()
+            .find(|c| c.id == "1002001")
+            .expect("row 1002001");
+        assert!(!row.hidden);
+        assert_eq!(db.verify_conversation_pin_status("1002001").unwrap(), None);
+        assert!(!db.conversation_pin_ids().iter().any(|id| id == "1002001"));
+    }
+
+    #[test]
+    fn sync_hidden_flags_assigns_server_md5_pin_and_tracks_pin_change() {
+        let dir = TempDir::new("hidden-server-pin");
+        let db = Db::open(&dir.0).expect("open db");
+        db.remember_conversation("1002002", "Bình", "", "user");
+        let md5_2580 = format!("{:x}", md5::compute(b"2580"));
+        let md5_9999 = format!("{:x}", md5::compute(b"9999"));
+
+        db.sync_hidden_flags(&["u1002002".to_string()], Some(&md5_2580));
+
+        assert!(db.is_conversation_hidden("1002002").unwrap_or(false));
+        assert!(db.conversation_pin_ids().iter().any(|id| id == "1002002"));
+        assert_eq!(
+            db.setting("server_hidden_pin_md5").as_deref(),
+            Some(md5_2580.as_str())
+        );
+        let (salt, hash) = db
+            .verify_conversation_pin_status("1002002")
+            .unwrap()
+            .expect("server MD5 pin");
+        assert_eq!(salt, "");
+        assert_eq!(hash, md5_2580);
+        assert_eq!(crate::vault::verify_pin_hash(&salt, &hash, "2580"), (true, true));
+        assert_eq!(crate::vault::verify_pin_hash(&salt, &hash, "0000"), (false, false));
+
+        // Đổi PIN trên điện thoại: PIN mới có hiệu lực, PIN cũ bị từ chối.
+        db.sync_hidden_flags(&["1002002".to_string()], Some(&md5_9999));
+        let (salt, hash) = db
+            .verify_conversation_pin_status("1002002")
+            .unwrap()
+            .expect("server MD5 pin mới");
+        assert_eq!(crate::vault::verify_pin_hash(&salt, &hash, "9999"), (true, true));
+        assert_eq!(crate::vault::verify_pin_hash(&salt, &hash, "2580"), (false, false));
     }
 
     #[test]

@@ -19,7 +19,7 @@ use gpui::{
 
 use crate::api;
 use crate::app::{
-    AppStore, MsgPreviewModalState, ReminderDetailState, SideCtxTarget, SideMediaKind,
+    AppEvent, AppStore, MsgPreviewModalState, ReminderDetailState, SideCtxTarget, SideMediaKind,
     chat_actions, social_actions, spawn_bg,
 };
 use crate::i18n::t;
@@ -1738,11 +1738,15 @@ pub fn render_side_context_menu(
             msg_id,
             cli_id,
             ts,
+            from_lightbox,
             ..
         } => {
             let mut cnt = 0usize;
             if !msg_id.is_empty() || !cli_id.is_empty() || *ts > 0 {
                 cnt += 1;
+            }
+            if *from_lightbox && *kind == SideMediaKind::Photo && store.read(cx).shell_settings.ocr_enabled {
+                cnt += 1; // Quét chữ từ ảnh (OCR)
             }
             if !url.is_empty() {
                 cnt += 1; // Sao chép ảnh / Sao chép liên kết
@@ -2035,6 +2039,28 @@ pub fn render_side_context_menu(
                             cx.notify();
                         });
                         chat_actions::jump_to(st_jump.clone(), mid_j.clone(), cid_j.clone(), ts, cx);
+                    },
+                ));
+            }
+
+            // 1d. Quét chữ từ ảnh (OCR) — chỉ ảnh trong Lightbox khi OCR đang bật.
+            if from_lightbox && kind == SideMediaKind::Photo && store.read(cx).shell_settings.ocr_enabled {
+                let st_ocr = store.clone();
+                panel = panel.child(ctx_row(
+                    "sctx-media-ocr",
+                    IconKind::ScanText,
+                    t(lang, "Quét chữ từ ảnh (OCR)", "Extract text (OCR)"),
+                    false,
+                    false,
+                    false,
+                    pal,
+                    None,
+                    move |_, cx| {
+                        close_side_menu(&st_ocr, cx);
+                        st_ocr.update(cx, |_, cx| {
+                            cx.emit(AppEvent::LightboxRunOcr);
+                            cx.notify();
+                        });
                     },
                 ));
             }

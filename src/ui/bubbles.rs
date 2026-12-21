@@ -1740,6 +1740,16 @@ fn responsive_bubble_max_w(chat_w: f32, mine: bool) -> f32 {
     }
 }
 
+/// Xoá tức thì trạng thái hover hàng tin nhắn (dùng khi cuộn danh sách để thanh tác vụ nhanh không treo lơ lửng).
+pub(crate) fn clear_msg_hover(store: &Entity<AppStore>, cx: &mut App) {
+    store.update(cx, |s, cx| {
+        if s.hovered_msg_idx.take().is_some() {
+            s.hovered_msg_gen = s.hovered_msg_gen.wrapping_add(1);
+            cx.notify();
+        }
+    });
+}
+
 /// Cập nhật trạng thái hover của hàng tin nhắn kèm độ trễ thoát 180ms để khi di chuột từ
 /// bong bóng sang thanh hành động nhanh hoặc nút thả tim góc dưới không bao giờ bị tắt đột ngột.
 fn set_msg_hover(store: &Entity<AppStore>, msg_idx: usize, hovered: bool, cx: &mut App) {
@@ -2665,6 +2675,7 @@ pub fn render_message_row(
 
             let st_row_hov = store.clone();
             let st_row_mm = store.clone();
+            let st_row_md = store.clone();
             let mut outer = div()
                 .id(ElementId::Name(SharedString::from(format!("row-wrap-{idx}"))))
                 .w_full()
@@ -2677,24 +2688,36 @@ pub fn render_message_row(
                 .on_hover(move |hovered, _, cx| {
                     set_msg_hover(&st_row_hov, msg_idx, *hovered, cx);
                 })
-                .on_mouse_move(move |_, _, cx| {
+                .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
+                    let ctrl_or_cmd = ev.modifiers.control || ev.modifiers.platform;
+                    let shift = ev.modifiers.shift;
+                    if ctrl_or_cmd {
+                        cx.stop_propagation();
+                        chat_actions::ctrl_toggle_select_msg(st_row_md.clone(), msg_idx, cx);
+                    } else if shift {
+                        cx.stop_propagation();
+                        chat_actions::shift_select_msg_range(st_row_md.clone(), msg_idx, cx);
+                    } else if select_mode {
+                        cx.stop_propagation();
+                        chat_actions::begin_drag_select_msg(st_row_md.clone(), msg_idx, cx);
+                    } else if !is_recalled && !is_masked_hidden && ev.click_count == 2 {
+                        cx.stop_propagation();
+                        chat_actions::reply_to_msg(st_row_md.clone(), msg_idx, cx);
+                    }
+                })
+                .on_mouse_move(move |ev, _, cx| {
+                    // Kéo chọn (#199): quét qua hàng tin khác khi đang nhấn giữ.
+                    if ev.pressed_button == Some(MouseButton::Left)
+                        && st_row_mm.read(cx).select_drag_active
+                    {
+                        chat_actions::extend_drag_select_msg(st_row_mm.clone(), msg_idx, cx);
+                    }
                     if st_row_mm.read(cx).hovered_msg_idx != Some(msg_idx) {
                         set_msg_hover(&st_row_mm, msg_idx, true, cx);
                     }
                 });
 
-            if !select_mode && !is_recalled && !is_masked_hidden {
-                let st_dbl = store.clone();
-                outer = outer.on_mouse_down(MouseButton::Left, move |ev, _, cx| {
-                    if ev.click_count == 2 {
-                        cx.stop_propagation();
-                        chat_actions::reply_to_msg(st_dbl.clone(), msg_idx, cx);
-                    }
-                });
-            }
-
             if select_mode {
-                let st_sel = store.clone();
                 let chk_bg = if is_selected {
                     pal.accent
                 } else {
@@ -2713,9 +2736,10 @@ pub fn render_message_row(
                     })
                     .rounded(px(10.0))
                     .cursor_pointer()
+                    // Chọn/bỏ chọn đã xử lý ở `on_mouse_down` phía trên (kéo chọn
+                    // cũng vậy) — KHÔNG toggle lần 2 ở `on_click` (#199).
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
-                        chat_actions::toggle_select_msg(st_sel.clone(), msg_idx, cx);
                     })
                     .child(
                         div()

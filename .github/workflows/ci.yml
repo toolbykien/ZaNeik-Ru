@@ -128,6 +128,7 @@ jobs:
         run: |
           cargo build --bin zaneik
           cargo test -p zalo-media --lib
+          cargo test --bin zaneik -- --skip live
           cargo clippy --bin zaneik -- -D clippy::correctness -D clippy::let_underscore_future
       - name: Test session restore and logout
         run: "cargo test -p zalo-app --lib session::tests::"

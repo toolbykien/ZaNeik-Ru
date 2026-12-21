@@ -9,6 +9,9 @@ pub mod events;
 pub mod folder_zip;
 pub mod media_actions;
 pub mod media_cache;
+pub mod ocr_actions;
+pub mod screenshot_actions;
+pub mod screenshot_raster;
 pub mod social_actions;
 pub mod store;
 pub mod types;
@@ -232,35 +235,107 @@ pub fn copy_image_to_clipboard(
     {
         use std::io::Write;
         use std::process::{Command, Stdio};
-        let on_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
-        let candidates: &[(&str, &[&str])] = if on_wayland {
+        use std::time::Duration;
+        let env_set = |key: &str| {
+            std::env::var_os(key)
+                .map(|v| !v.is_empty())
+                .unwrap_or(false)
+        };
+        let wayland = env_set("WAYLAND_DISPLAY");
+        let x11 = env_set("DISPLAY");
+        // Chỉ thử tool có backend màn hình tương ứng (giống
+        // `copy_text_via_clip_tool`): `spawn` thành công chưa nói lên tool
+        // mở được display/compositor, và báo `true` sớm chính là lỗi ảnh
+        // chụp không vào được clipboard.
+        let candidates: &[(&str, &[&str], bool)] = if wayland {
             &[
-                ("wl-copy", &["--type", "image/png"]),
-                ("xclip", &["-selection", "clipboard", "-t", "image/png", "-i"]),
+                ("wl-copy", &["--type", "image/png"], true),
+                (
+                    "xclip",
+                    &["-selection", "clipboard", "-t", "image/png", "-i"],
+                    x11,
+                ),
             ]
         } else {
             &[
-                ("xclip", &["-selection", "clipboard", "-t", "image/png", "-i"]),
-                ("wl-copy", &["--type", "image/png"]),
+                (
+                    "xclip",
+                    &["-selection", "clipboard", "-t", "image/png", "-i"],
+                    x11,
+                ),
+                ("wl-copy", &["--type", "image/png"], false),
             ]
         };
-        for &(bin, args) in candidates {
-            if let Ok(mut child) = Command::new(bin)
+        for &(bin, args, usable) in candidates {
+            if !usable {
+                continue;
+            }
+            let Ok(mut child) = Command::new(bin)
                 .args(args)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
-            {
-                let data = png_bytes.to_vec();
-                std::thread::spawn(move || {
-                    if let Some(mut stdin) = child.stdin.take() {
-                        let _ = stdin.write_all(&data);
+            else {
+                continue;
+            };
+            // Ghi đồng bộ toàn bộ PNG rồi drop stdin ngay để gửi EOF.
+            // Hàm này luôn chạy trên luồng nền nên `write_all` block ở đây
+            // không đóng băng UI. Ghi lỗi (tool đã thoát) → dọn + thử tiếp.
+            let write_ok = match child.stdin.take() {
+                Some(mut stdin) => {
+                    let ok = stdin.write_all(png_bytes).is_ok();
+                    drop(stdin);
+                    ok
+                }
+                None => false,
+            };
+            if !write_ok {
+                let _ = child.kill();
+                let _ = child.wait();
+                continue;
+            }
+            // Thăm dò ngắn tối đa ~40ms (10 × 4ms): `wl-copy` thường đọc hết
+            // stdin, đăng ký selection, fork nền rồi parent thoát 0;
+            // `xclip` ở lại giữ selection nên vẫn sống sau thăm dò.
+            let mut exited: Option<std::process::ExitStatus> = None;
+            let mut probe_failed = false;
+            for _ in 0..10 {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        exited = Some(status);
+                        break;
                     }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(4)),
+                    Err(_) => {
+                        probe_failed = true;
+                        break;
+                    }
+                }
+            }
+            if probe_failed {
+                let _ = child.kill();
+                let _ = child.wait();
+                continue;
+            }
+            if let Some(status) = exited {
+                if status.success() {
+                    return true;
+                }
+                continue;
+            }
+            // Tool còn sống và giữ selection: thread nền nhẹ chỉ `wait()`
+            // để tránh zombie, rồi báo thành công ngay.
+            let spawned = std::thread::Builder::new()
+                .name(format!("zaneik-clip-img-{bin}"))
+                .spawn(move || {
                     let _ = child.wait();
                 });
+            if spawned.is_ok() {
                 return true;
             }
+            // Không spawn được thread canh `wait()` (hiếm) → thử tool kế.
+            continue;
         }
     }
 
@@ -350,26 +425,16 @@ fn write_paste_file(png: &[u8]) -> Option<std::path::PathBuf> {
 
 /// Đọc ảnh hoặc danh sách file từ clipboard (hỗ trợ Wayland `wl-paste` / `arboard`).
 pub fn read_clipboard_media() -> Option<Vec<String>> {
-    // 1. Thử đọc ảnh qua arboard trước (đa nền tảng).
-    if let Ok(mut cb) = arboard::Clipboard::new() {
-        if let Ok(img) = cb.get_image() {
-            if let Some(rgba) =
-                image::RgbaImage::from_raw(img.width as u32, img.height as u32, img.bytes.into_owned())
-            {
-                let mut png = std::io::Cursor::new(Vec::new());
-                if rgba.write_to(&mut png, image::ImageFormat::Png).is_ok() {
-                    if let Some(path) = write_paste_file(png.get_ref()) {
-                        return Some(vec![path.to_string_lossy().into_owned()]);
-                    }
-                }
-            }
-        }
-    }
-    // 2. Linux Wayland/X11: kiểm tra `text/uri-list` hoặc `image/png` từ `wl-paste` / `xclip`.
+    // 1. Linux Wayland: ưu tiên `wl-paste` (`text/uri-list` rồi `image/png`)
+    //    TRƯỚC `arboard` (XWayland) để ảnh vừa `wl-copy` từ Screenshot
+    //    Editor được dán ngay trong ZaNeik mà không bị clipboard XWayland cũ
+    //    che mất. `wl-paste` không có file/ảnh mới rơi xuống `arboard`.
     #[cfg(target_os = "linux")]
     {
         use std::process::Command;
-        let on_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+        let on_wayland = std::env::var_os("WAYLAND_DISPLAY")
+            .map(|v| !v.is_empty())
+            .unwrap_or(false);
         if on_wayland {
             if let Ok(out) = Command::new("wl-paste").args(["--list-types"]).output() {
                 if out.status.success() {
@@ -394,6 +459,35 @@ pub fn read_clipboard_media() -> Option<Vec<String>> {
                                 }
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(mut cb) = arboard::Clipboard::new() {
+        // 2. Ưu tiên danh sách tệp (`CF_HDROP` trên Windows, `file_list()` của
+        //    arboard 3.7): khi sao chép nhiều tệp từ File Explorer, clipboard
+        //    đồng thời chứa ảnh icon/thumbnail — đọc `get_image()` trước sẽ
+        //    chỉ lấy 1 ảnh, làm mất các tệp còn lại.
+        if let Ok(paths) = cb.get().file_list() {
+            let existing: Vec<String> = paths
+                .into_iter()
+                .filter(|p| p.exists())
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            if !existing.is_empty() {
+                return Some(existing);
+            }
+        }
+        // 3. Không có danh sách tệp hợp lệ mới thử ảnh qua arboard.
+        if let Ok(img) = cb.get_image() {
+            if let Some(rgba) =
+                image::RgbaImage::from_raw(img.width as u32, img.height as u32, img.bytes.into_owned())
+            {
+                let mut png = std::io::Cursor::new(Vec::new());
+                if rgba.write_to(&mut png, image::ImageFormat::Png).is_ok() {
+                    if let Some(path) = write_paste_file(png.get_ref()) {
+                        return Some(vec![path.to_string_lossy().into_owned()]);
                     }
                 }
             }

@@ -2743,6 +2743,27 @@ pub enum AppEvent {
     ComposerInsertText(String),
     ComposerSetDraft(String),
     FocusComposer,
+    /// Focus vào ô tìm kiếm trong hội thoại hiện tại (`Ctrl/Cmd+F`, #192).
+    FocusChatSearch,
+    /// Focus vào ô tìm kiếm tất cả hội thoại ở sidebar (`Ctrl/Cmd+Shift+F`, #192).
+    FocusGlobalSearch,
+    /// Bắt đầu chụp ảnh màn hình (2 chế độ: kèm hoặc ẩn cửa sổ ZaNeik).
+    StartScreenshotCapture { exclude_zaneik: bool },
+    /// Menu chuột phải ảnh trong Lightbox yêu cầu quét chữ OCR ngay (Slice S9).
+    LightboxRunOcr,
+    /// Nhận phím đặc biệt (vd `PrtSc` trên Windows) từ trình lắng nghe hệ thống khi đang ghi phím tắt.
+    RecordHotkey(String),
+}
+
+/// Phiên chụp màn hình đang chờ xử lý (Slice S6: đính kèm ngay; S7 mở editor overlay).
+#[derive(Clone, Debug)]
+pub struct ScreenshotSession {
+    pub session_id: u64,
+    pub session_gen: u64,
+    pub screen: std::sync::Arc<crate::system::screenshot::CapturedScreen>,
+    pub bg_preview: Option<std::sync::Arc<gpui::RenderImage>>,
+    pub exclude_zaneik: bool,
+    pub target_thread_id: Option<String>,
 }
 
 #[cfg(test)]

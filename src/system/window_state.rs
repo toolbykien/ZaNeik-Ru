@@ -88,6 +88,259 @@ pub fn default_quick_replies() -> Vec<String> {
     ]
 }
 
+/// Khoá JSON của cờ ghim nhóm Tin nhắn từ người lạ trong `shell-settings.json`.
+pub const PIN_STRANGERS: &str = "strangers_pinned";
+
+/// Phím tắt tuỳ chỉnh của người dùng (S5). Chuỗi chuẩn hoá dạng
+/// `"mod+shift+f"`: modifier theo thứ tự `mod`/`ctrl`/`alt`/`shift` + phím chính
+/// chữ thường. `"mod"` = Cmd (`platform`) trên macOS, Ctrl trên Linux/Windows.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HotkeyPrefs {
+    pub find_in_chat: String,
+    pub find_global: String,
+    pub quick_switch: String,
+    pub toggle_sidebar: String,
+    pub open_settings: String,
+    pub lock_app: String,
+    pub screenshot_with_zaneik: String,
+    pub screenshot_hide_zaneik: String,
+    pub quit_app: String,
+}
+
+/// Phím tắt Thoát mặc định: macOS giữ hành vi cũ `Ctrl+Q`, các OS khác `mod+q`.
+pub fn default_quit_app() -> String {
+    if cfg!(target_os = "macos") {
+        "ctrl+q".to_string()
+    } else {
+        "mod+q".to_string()
+    }
+}
+
+impl HotkeyPrefs {
+    /// Giá trị mặc định của một trường theo tên field (tĩnh, không cấp phát).
+    pub fn default_for_field(field: &str) -> Option<&'static str> {
+        Some(match field {
+            "find_in_chat" => "mod+f",
+            "find_global" => "mod+shift+f",
+            "quick_switch" => "mod+k",
+            "toggle_sidebar" => "mod+b",
+            "open_settings" => "mod+,",
+            "lock_app" => "mod+l",
+            "screenshot_with_zaneik" => "mod+shift+s",
+            "screenshot_hide_zaneik" => "mod+alt+s",
+            "quit_app" => {
+                if cfg!(target_os = "macos") {
+                    "ctrl+q"
+                } else {
+                    "mod+q"
+                }
+            }
+            _ => return None,
+        })
+    }
+
+    /// Toàn bộ (field, giá trị hiện tại) theo thứ tự khai báo.
+    pub fn fields(&self) -> [(&'static str, &String); 9] {
+        [
+            ("find_in_chat", &self.find_in_chat),
+            ("find_global", &self.find_global),
+            ("quick_switch", &self.quick_switch),
+            ("toggle_sidebar", &self.toggle_sidebar),
+            ("open_settings", &self.open_settings),
+            ("lock_app", &self.lock_app),
+            ("screenshot_with_zaneik", &self.screenshot_with_zaneik),
+            ("screenshot_hide_zaneik", &self.screenshot_hide_zaneik),
+            ("quit_app", &self.quit_app),
+        ]
+    }
+
+    pub fn get_field(&self, field: &str) -> Option<&str> {
+        self.fields()
+            .into_iter()
+            .find(|(name, _)| *name == field)
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// Gán một trường đã chuẩn hoá; `false` nếu field lạ hoặc combo không hợp lệ.
+    pub fn set_field(&mut self, field: &str, combo: String) -> bool {
+        let slot = match field {
+            "find_in_chat" => &mut self.find_in_chat,
+            "find_global" => &mut self.find_global,
+            "quick_switch" => &mut self.quick_switch,
+            "toggle_sidebar" => &mut self.toggle_sidebar,
+            "open_settings" => &mut self.open_settings,
+            "lock_app" => &mut self.lock_app,
+            "screenshot_with_zaneik" => &mut self.screenshot_with_zaneik,
+            "screenshot_hide_zaneik" => &mut self.screenshot_hide_zaneik,
+            "quit_app" => &mut self.quit_app,
+            _ => return false,
+        };
+        *slot = combo;
+        true
+    }
+
+    /// Chuẩn hoá tên phím tắt đặc biệt (vd `prtsc`/`snapshot`/`print` → `printscreen`).
+    pub fn canonical_key(token: &str) -> &str {
+        match token {
+            "printscreen" | "prtsc" | "prtscr" | "print" | "snapshot" | "sysreq" => "printscreen",
+            other => other,
+        }
+    }
+
+    /// Phím được phép gán đơn lẻ (không cần modifier) mà không ảnh hưởng gõ tin nhắn.
+    pub fn is_standalone_key(key: &str) -> bool {
+        Self::canonical_key(key) == "printscreen"
+    }
+
+    /// Chuẩn hoá tổ hợp phím: chữ thường, sắp thứ tự modifier
+    /// `mod`/`ctrl`/`alt`/`shift` rồi tới phím chính. Bắt buộc ≥1 modifier
+    /// (trừ phím chuyên dụng như `printscreen` để tránh làm hỏng gõ tin nhắn) và độ dài ≤ 32.
+    pub fn normalize_combo(raw: &str) -> Option<String> {
+        let lowered = raw.trim().to_ascii_lowercase();
+        if lowered.is_empty() || lowered.len() > 32 {
+            return None;
+        }
+        let (mut has_mod, mut has_ctrl, mut has_alt, mut has_shift) = (false, false, false, false);
+        let mut key: Option<&str> = None;
+        for token in lowered.split('+') {
+            let token = token.trim();
+            if token.is_empty() {
+                return None;
+            }
+            match token {
+                "mod" | "platform" | "cmd" | "command" | "meta" | "super" => has_mod = true,
+                "ctrl" | "control" => has_ctrl = true,
+                "alt" | "option" | "opt" => has_alt = true,
+                "shift" => has_shift = true,
+                _ => {
+                    let canon = Self::canonical_key(token);
+                    if key.is_some()
+                        || canon.len() > 16
+                        || canon.chars().any(|c| c.is_whitespace())
+                    {
+                        return None;
+                    }
+                    key = Some(canon);
+                }
+            }
+        }
+        let key = key?;
+        if !has_mod && !has_ctrl && !has_alt && !has_shift && !Self::is_standalone_key(key) {
+            return None;
+        }
+        let mut parts: Vec<&str> = Vec::with_capacity(5);
+        if has_mod {
+            parts.push("mod");
+        }
+        if has_ctrl {
+            parts.push("ctrl");
+        }
+        if has_alt {
+            parts.push("alt");
+        }
+        if has_shift {
+            parts.push("shift");
+        }
+        parts.push(key);
+        let out = parts.join("+");
+        if out.len() > 32 { None } else { Some(out) }
+    }
+
+    /// Khớp một combo chuẩn hoá với keystroke hiện tại. `"mod"` khớp `platform`
+    /// trên macOS và `ctrl` trên Linux/Windows; `"ctrl"` luôn khớp `ctrl` thật.
+    /// Modifier thừa (vd Shift khi combo không có Shift) → không khớp, để
+    /// `mod+f` không nuốt `mod+shift+f`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matches_keystroke(
+        combo: &str,
+        key: &str,
+        ctrl: bool,
+        platform: bool,
+        alt: bool,
+        shift: bool,
+        is_macos: bool,
+    ) -> bool {
+        let Some(normalized) = Self::normalize_combo(combo) else {
+            return false;
+        };
+        let mut tokens = normalized.split('+');
+        let key_part = tokens.next_back().unwrap_or_default();
+        let incoming = key.trim().to_ascii_lowercase();
+        let incoming_canon = Self::canonical_key(&incoming);
+        if !key_part.eq_ignore_ascii_case(incoming_canon) {
+            return false;
+        }
+        let (mut want_mod, mut want_ctrl, mut want_alt, mut want_shift) =
+            (false, false, false, false);
+        for token in tokens {
+            match token {
+                "mod" => want_mod = true,
+                "ctrl" => want_ctrl = true,
+                "alt" => want_alt = true,
+                "shift" => want_shift = true,
+                _ => {}
+            }
+        }
+        let mod_ok = if is_macos { platform } else { ctrl };
+        if want_mod && !mod_ok {
+            return false;
+        }
+        if want_ctrl && !ctrl {
+            return false;
+        }
+        if want_alt != alt || want_shift != shift {
+            return false;
+        }
+        // Ctrl/Cmd thừa: trên Linux/Windows Ctrl phục vụ cả `mod` nên không tính thừa.
+        if ctrl && !want_ctrl && !(!is_macos && want_mod) {
+            return false;
+        }
+        if platform && is_macos && !want_mod {
+            return false;
+        }
+        if platform && !is_macos {
+            // Super trên Linux/Windows là modifier thừa so với mọi combo chuẩn hoá.
+            return false;
+        }
+        true
+    }
+
+    /// Trả tên field đang giữ `candidate` (khác `target_field`), nếu có.
+    pub fn find_conflict(&self, target_field: &str, candidate: &str) -> Option<&'static str> {
+        let normalized = Self::normalize_combo(candidate)?;
+        self.fields().into_iter().find_map(|(name, value)| {
+            if name != target_field
+                && Self::normalize_combo(value).as_deref() == Some(normalized.as_str())
+            {
+                Some(name)
+            } else {
+                None
+            }
+        })
+    }
+}
+
+impl Default for HotkeyPrefs {
+    fn default() -> Self {
+        Self {
+            find_in_chat: Self::default_for_field("find_in_chat").unwrap().into(),
+            find_global: Self::default_for_field("find_global").unwrap().into(),
+            quick_switch: Self::default_for_field("quick_switch").unwrap().into(),
+            toggle_sidebar: Self::default_for_field("toggle_sidebar").unwrap().into(),
+            open_settings: Self::default_for_field("open_settings").unwrap().into(),
+            lock_app: Self::default_for_field("lock_app").unwrap().into(),
+            screenshot_with_zaneik: Self::default_for_field("screenshot_with_zaneik")
+                .unwrap()
+                .into(),
+            screenshot_hide_zaneik: Self::default_for_field("screenshot_hide_zaneik")
+                .unwrap()
+                .into(),
+            quit_app: default_quit_app(),
+        }
+    }
+}
+
 /// Tuỳ chọn shell + Thiết lập ZaNeik — file `shell-settings.json`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -173,10 +426,17 @@ pub struct ShellSettings {
     pub show_info: bool,
     /// Ghim hàng "Tin nhắn từ người lạ" ngay dưới các hội thoại ghim thường (#97).
     pub strangers_pinned: bool,
+    /// Pillar B/C (S5): nhấn Enter sau khi chọn vùng chụp thì gửi ngay (mặc định `true`).
+    pub screenshot_default_send: bool,
+    /// Pillar B (S5): hiện kính lúp phóng đại pixel khi chọn vùng chụp (mặc định `true`).
+    pub screenshot_show_loupe: bool,
+    /// Pillar C (S5): bật quét chữ từ hình ảnh bằng OCR cục bộ (mặc định `true`).
+    pub ocr_enabled: bool,
+    /// Pillar C (S5): tự động phát hiện chữ trong Lightbox (mặc định `true`).
+    pub ocr_auto_detect_lightbox: bool,
+    /// Phím tắt tuỳ chỉnh chuyên sâu (S5).
+    pub hotkeys: HotkeyPrefs,
 }
-
-/// Khoá JSON của cờ ghim nhóm Tin nhắn từ người lạ trong `shell-settings.json`.
-pub const PIN_STRANGERS: &str = "strangers_pinned";
 
 /// Trạng thái định dạng văn bản giàu `Aa` được lưu bền vững trong `shell-settings.json`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -245,6 +505,11 @@ impl Default for ShellSettings {
             floating_islands: true,
             show_info: false,
             strangers_pinned: false,
+            screenshot_default_send: true,
+            screenshot_show_loupe: true,
+            ocr_enabled: true,
+            ocr_auto_detect_lightbox: true,
+            hotkeys: HotkeyPrefs::default(),
         }
     }
 }
@@ -299,6 +564,10 @@ impl ShellSettings {
                 | "sidebar_bubble_timer_bar"
                 | "floating_islands"
                 | "show_info"
+                | "screenshot_default_send"
+                | "screenshot_show_loupe"
+                | "ocr_enabled"
+                | "ocr_auto_detect_lightbox"
                 | PIN_STRANGERS => {
                     let Some(b) = v.as_bool() else { continue };
                     match k.as_str() {
@@ -321,6 +590,10 @@ impl ShellSettings {
                         "sidebar_bubble_timer_bar" => out.sidebar_bubble_timer_bar = b,
                         "floating_islands" => out.floating_islands = b,
                         "show_info" => out.show_info = b,
+                        "screenshot_default_send" => out.screenshot_default_send = b,
+                        "screenshot_show_loupe" => out.screenshot_show_loupe = b,
+                        "ocr_enabled" => out.ocr_enabled = b,
+                        "ocr_auto_detect_lightbox" => out.ocr_auto_detect_lightbox = b,
                         PIN_STRANGERS => out.strangers_pinned = b,
                         _ => out.quick_reply_enabled = b,
                     }
@@ -459,6 +732,29 @@ impl ShellSettings {
                             .collect();
                         if !next.is_empty() {
                             out.quick_react_bar = next;
+                        }
+                    }
+                }
+                "hotkeys" => {
+                    if v.is_null() {
+                        out.hotkeys = HotkeyPrefs::default();
+                    } else if let Some(obj) = v.as_object() {
+                        for (field, _) in HotkeyPrefs::default().fields() {
+                            let Some(val) = obj.get(field) else { continue };
+                            if val.is_null() {
+                                if let Some(def) = HotkeyPrefs::default_for_field(field) {
+                                    out.hotkeys.set_field(field, def.to_string());
+                                }
+                            } else if let Some(s) = val.as_str() {
+                                if s.trim().is_empty() {
+                                    if let Some(def) = HotkeyPrefs::default_for_field(field) {
+                                        out.hotkeys.set_field(field, def.to_string());
+                                    }
+                                } else if let Some(norm) = HotkeyPrefs::normalize_combo(s) {
+                                    out.hotkeys.set_field(field, norm);
+                                }
+                                // Combo không hợp lệ (vd thiếu modifier) → giữ nguyên giá trị cũ.
+                            }
                         }
                     }
                 }
@@ -628,6 +924,20 @@ impl ShellSettings {
         }
         self.noti_sound = sanitize_file_name(&self.noti_sound);
         self.ringtone = sanitize_file_name(&self.ringtone);
+        // Phím tắt chỉnh tay/hỏng → chuẩn hoá lại, không hợp lệ thì về mặc định theo field.
+        let hotkey_updates: Vec<(&'static str, String)> = self
+            .hotkeys
+            .fields()
+            .into_iter()
+            .filter_map(|(field, current)| {
+                let next = HotkeyPrefs::normalize_combo(current)
+                    .or_else(|| HotkeyPrefs::default_for_field(field).map(str::to_string))?;
+                (next != *current).then_some((field, next))
+            })
+            .collect();
+        for (field, value) in hotkey_updates {
+            let _ = self.hotkeys.set_field(field, value);
+        }
         self
     }
 }
@@ -1186,12 +1496,27 @@ mod tests {
             floating_islands: true,
             show_info: true,
             strangers_pinned: true,
+            screenshot_default_send: false,
+            screenshot_show_loupe: false,
+            ocr_enabled: false,
+            ocr_auto_detect_lightbox: false,
+            hotkeys: HotkeyPrefs {
+                find_global: "mod+alt+f".into(),
+                ..HotkeyPrefs::default()
+            },
         };
         let json = serde_json::to_string(&s).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         let obj = v.as_object().unwrap();
-        assert_eq!(obj.len(), 40);
+        assert_eq!(obj.len(), 45);
         assert_eq!(v["show_info"], true);
+        // 5 trường mới (S5) serialize/deserialize chuẩn.
+        assert_eq!(v["screenshot_default_send"], false);
+        assert_eq!(v["screenshot_show_loupe"], false);
+        assert_eq!(v["ocr_enabled"], false);
+        assert_eq!(v["ocr_auto_detect_lightbox"], false);
+        assert_eq!(v["hotkeys"]["find_global"], "mod+alt+f");
+        assert_eq!(v["hotkeys"]["find_in_chat"], "mod+f");
         assert_eq!(v[PIN_STRANGERS], true);
         assert_eq!(v["sidebar_bubble_timer_bar"], false);
         assert_eq!(v["primary_color"], "#eab308");
@@ -1363,5 +1688,112 @@ mod tests {
         assert!((loaded.sidebar_droplet_y_ratio - 0.12).abs() < 1e-5);
         assert_eq!(loaded.primary_color, "#0b7cff");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hotkey_normalize_orders_modifiers_and_requires_one() {
+        assert_eq!(
+            HotkeyPrefs::normalize_combo("SHIFT+Mod+F").as_deref(),
+            Some("mod+shift+f")
+        );
+        assert_eq!(
+            HotkeyPrefs::normalize_combo(" alt + ctrl + k ").as_deref(),
+            Some("ctrl+alt+k")
+        );
+        assert_eq!(
+            HotkeyPrefs::normalize_combo("mod+mod+f").as_deref(),
+            Some("mod+f")
+        );
+        assert_eq!(
+            HotkeyPrefs::normalize_combo("mod+,").as_deref(),
+            Some("mod+,")
+        );
+        // Không modifier / không phím chính / rỗng / quá dài → None.
+        assert_eq!(HotkeyPrefs::normalize_combo("f"), None);
+        assert_eq!(HotkeyPrefs::normalize_combo("mod+shift"), None);
+        assert_eq!(HotkeyPrefs::normalize_combo(""), None);
+        assert_eq!(HotkeyPrefs::normalize_combo("mod+"), None);
+        let long = format!("mod+{}", "a".repeat(40));
+        assert_eq!(HotkeyPrefs::normalize_combo(&long), None);
+    }
+
+    #[test]
+    fn hotkey_matches_keystroke_is_os_aware_and_exact() {
+        // Linux/Windows: mod == Ctrl thật.
+        assert!(HotkeyPrefs::matches_keystroke(
+            "mod+f", "f", true, false, false, false, false
+        ));
+        assert!(HotkeyPrefs::matches_keystroke(
+            "mod+shift+F", "F", true, false, false, true, false
+        ));
+        // Shift thừa không khớp combo không Shift (find_in_chat không nuốt find_global).
+        assert!(!HotkeyPrefs::matches_keystroke(
+            "mod+f", "f", true, false, false, true, false
+        ));
+        // macOS: mod == Cmd/platform; Ctrl thật không thay Cmd.
+        assert!(HotkeyPrefs::matches_keystroke(
+            "mod+f", "f", false, true, false, false, true
+        ));
+        assert!(!HotkeyPrefs::matches_keystroke(
+            "mod+f", "f", true, false, false, false, true
+        ));
+        // macOS quit cũ: ctrl+q khớp Ctrl thật, không khớp Cmd.
+        assert!(HotkeyPrefs::matches_keystroke(
+            "ctrl+q", "q", true, false, false, false, true
+        ));
+        assert!(!HotkeyPrefs::matches_keystroke(
+            "ctrl+q", "q", false, true, false, false, true
+        ));
+        assert!(!HotkeyPrefs::matches_keystroke(
+            "mod+f", "g", true, false, false, false, false
+        ));
+    }
+
+    #[test]
+    fn hotkey_find_conflict_and_patch_rules() {
+        let prefs = HotkeyPrefs::default();
+        assert_eq!(
+            prefs.find_conflict("quick_switch", "SHIFT+mod+f"),
+            Some("find_global")
+        );
+        assert_eq!(prefs.find_conflict("find_in_chat", "mod+f"), None);
+        assert_eq!(prefs.find_conflict("find_in_chat", "mod+alt+f"), None);
+        assert_eq!(prefs.find_conflict("find_in_chat", "f"), None);
+
+        let base = ShellSettings::default();
+        let merged = base.merged_with_patch(&serde_json::json!({
+            "screenshot_default_send": false,
+            "ocr_enabled": false,
+            "hotkeys": { "find_in_chat": "Alt+MOD+g", "quick_switch": "" }
+        }));
+        assert!(!merged.screenshot_default_send);
+        assert!(!merged.ocr_enabled);
+        assert!(merged.screenshot_show_loupe && merged.ocr_auto_detect_lightbox);
+        assert_eq!(merged.hotkeys.find_in_chat, "mod+alt+g");
+        assert_eq!(merged.hotkeys.quick_switch, "mod+k"); // rỗng → mặc định
+
+        // null theo trường → mặc định; combo thiếu modifier → giữ nguyên cũ.
+        let reset = merged.merged_with_patch(&serde_json::json!({
+            "hotkeys": { "find_in_chat": serde_json::Value::Null, "quick_switch": "x" }
+        }));
+        assert_eq!(reset.hotkeys.find_in_chat, "mod+f");
+        assert_eq!(reset.hotkeys.quick_switch, "mod+k");
+    }
+
+    #[test]
+    fn hotkey_and_capture_fields_backward_compatible_with_old_json() {
+        // JSON cũ thiếu 5 trường mới → default S5 (4 bool đều true).
+        let old: ShellSettings = serde_json::from_str(r#"{"theme":"light","sound":false}"#).unwrap();
+        assert!(old.screenshot_default_send);
+        assert!(old.screenshot_show_loupe);
+        assert!(old.ocr_enabled);
+        assert!(old.ocr_auto_detect_lightbox);
+        assert_eq!(old.hotkeys, HotkeyPrefs::default());
+        assert_eq!(old.hotkeys.quit_app, default_quit_app());
+        // JSON cũ có hotkeys một phần → field thiếu lấy mặc định theo field.
+        let partial: ShellSettings =
+            serde_json::from_str(r#"{"hotkeys":{"toggle_sidebar":"mod+j"}}"#).unwrap();
+        assert_eq!(partial.hotkeys.toggle_sidebar, "mod+j");
+        assert_eq!(partial.hotkeys.find_in_chat, "mod+f");
     }
 }

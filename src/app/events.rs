@@ -591,6 +591,34 @@ pub fn handle_event(store: &Entity<AppStore>, ev: &str, payload: Value, cx: &mut
             refresh_friends_silent(store.clone(), cx);
             chat_actions::load_threads(store.clone(), cx);
         }
+        "hidden-changed" => {
+            let (logged_in, sess_gen) = {
+                let s = store.read(cx);
+                (s.logged_in, s.session_gen)
+            };
+            if !logged_in {
+                return;
+            }
+            // Ẩn/bỏ ẩn từ điện thoại: nạp lại danh sách hội thoại để đồng bộ
+            // cờ hidden + PIN server ngay, không cần restart app (#191/#190).
+            let store_hidden = store.clone();
+            cx.spawn(async move |cx: &mut AsyncApp| {
+                chat_actions::load_threads_async(store_hidden.clone(), cx).await;
+                // Dọn `unlocked_hidden` của các thread không còn ẩn sau reload.
+                store_hidden.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return;
+                    }
+                    let before = s.unlocked_hidden.len();
+                    s.unlocked_hidden
+                        .retain(|id| s.threads.iter().any(|t| &t.id == id && t.hidden));
+                    if s.unlocked_hidden.len() != before {
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
         "alias-changed" => {
             if !store.read(cx).logged_in {
                 return;
@@ -1815,6 +1843,21 @@ fn refresh_friends_silent(store: Entity<AppStore>, cx: &mut App) {
 // Sự kiện hội thoại realtime (`chat-event`)
 // ---------------------------------------------------------------------------
 
+/// Có bắn desktop notification/âm báo cho tin nhắn đến này không (#197):
+/// chỉ khi là tin CỦA NGƯỜI KHÁC, app không khoá, không phải offline replay
+/// (WS `cmd 510..=529`), chưa được đọc ở thiết bị khác (`already_seen`), và
+/// là tin mới nhất của hội thoại. Tin replay/đã xem vẫn lưu DB + cập nhật
+/// danh sách/unread cục bộ như cũ, chỉ không spam thông báo lúc khởi động.
+pub(crate) fn should_notify_incoming_message(
+    mine: bool,
+    app_locked: bool,
+    is_replay: bool,
+    already_seen: bool,
+    is_latest_in_thread: bool,
+) -> bool {
+    !(mine || app_locked || is_replay || already_seen || !is_latest_in_thread)
+}
+
 pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
     if !store.read(cx).logged_in {
         return;
@@ -1860,8 +1903,22 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
 
             let is_latest_in_thread = update_thread_from_message(store, &tid, &m, active, cx);
 
-            // Desktop notification + âm báo: bỏ qua tin của chính mình và hội thoại tắt thông báo.
-            if !m.mine && !store.read(cx).app_lock.locked() {
+            // Desktop notification + âm báo: bỏ qua tin của chính mình, hội
+            // thoại tắt thông báo, tin offline replay/đã xem/tin cũ không
+            // phải mới nhất của hội thoại (#197).
+            let is_replay = payload.get("replay").and_then(|v| v.as_bool()).unwrap_or(false);
+            let already_seen = payload
+                .get("already_seen")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let app_locked = store.read(cx).app_lock.locked();
+            if should_notify_incoming_message(
+                m.mine,
+                app_locked,
+                is_replay,
+                already_seen,
+                is_latest_in_thread,
+            ) {
                 let payload_is_group = payload
                     .get("is_group")
                     .and_then(|v| v.as_bool())
@@ -2855,6 +2912,46 @@ pub fn handle_system_event(store: &Entity<AppStore>, payload: Value, cx: &mut Ap
                 cx.emit(AppEvent::FocusMainWindow);
             });
         }
+        "screenshot" => {
+            let exclude = payload
+                .get("exclude_zaneik")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            crate::app::screenshot_actions::request_screenshot(store.clone(), exclude, cx);
+        }
+        "hotkey-record" => {
+            if let Some(combo) = payload.get("combo").and_then(|x| x.as_str()) {
+                let combo = combo.to_string();
+                store.update(cx, |_, cx| {
+                    cx.emit(AppEvent::RecordHotkey(combo));
+                });
+            }
+        }
+        "hotkey-register-failed" => {
+            let combo = payload
+                .get("combo")
+                .and_then(|x| x.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let is_prtsc = crate::system::window_state::HotkeyPrefs::normalize_combo(&combo)
+                .as_deref()
+                == Some("printscreen");
+            store.update(cx, |s, cx| {
+                let lang = s.lang();
+                let msg = if is_prtsc {
+                    if lang.is_en() {
+                        "PrtSc is currently reserved by Windows (Snipping Tool). Disable \"Use the Print screen key to open screen capture\" in Windows Settings → Accessibility → Keyboard to use it globally."
+                    } else {
+                        "Phím PrtSc đang bị Windows (Snipping Tool) chiếm. Hãy tắt \"Use the Print screen key to open screen capture\" trong Cài đặt Windows → Trợ năng → Bàn phím để dùng toàn hệ thống."
+                    }
+                } else if lang.is_en() {
+                    "Could not register global shortcut — another application may be using it."
+                } else {
+                    "Không đăng ký được phím tắt toàn hệ thống — có thể ứng dụng khác đang sử dụng."
+                };
+                s.show_toast(msg, true, cx);
+            });
+        }
         "quit" => {
             system::mark_quitting();
             store.update(cx, |_, cx| {
@@ -3607,5 +3704,28 @@ mod notification_sender_tests {
             resolve_notification_sender_name(&threads, &friends, "9999", "9999", "Khách lạ", false),
             "Khách lạ"
         );
+    }
+}
+
+#[cfg(test)]
+mod should_notify_incoming_message_tests {
+    use super::should_notify_incoming_message;
+
+    #[test]
+    fn notify_only_for_latest_unseen_live_message_from_peer() {
+        // (mine, app_locked, is_replay, already_seen, is_latest_in_thread)
+        // Tin mới duy nhất đủ điều kiện: của người khác, app mở, live,
+        // chưa xem, mới nhất hội thoại -> bắn thông báo.
+        assert!(should_notify_incoming_message(false, false, false, false, true));
+        // Tin của chính mình.
+        assert!(!should_notify_incoming_message(true, false, false, false, true));
+        // App đang khoá.
+        assert!(!should_notify_incoming_message(false, true, false, false, true));
+        // Offline replay (cmd 510..=529) lúc khởi động.
+        assert!(!should_notify_incoming_message(false, false, true, false, true));
+        // Đã đọc trên thiết bị khác.
+        assert!(!should_notify_incoming_message(false, false, false, true, true));
+        // Backfill cũ, không phải tin mới nhất của hội thoại.
+        assert!(!should_notify_incoming_message(false, false, false, false, false));
     }
 }
