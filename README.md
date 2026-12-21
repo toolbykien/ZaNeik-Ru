@@ -57,7 +57,7 @@ Không Electron · Không WebView · Nhẹ RAM · Một tệp thực thi gốc c
 ### Tiện ích thực tế & Tự động cập nhật
 - **Quản lý dung lượng:** Phân tách rõ tệp hội thoại, cache ảnh xem trước và CSDL tin nhắn; dọn sạch bộ đệm không làm mất lịch sử.
 - **Quản lý danh bạ:** Lọc bạn bè 0 tin nhắn, ít tương tác hoặc theo nhãn để dọn gọn danh sách.
-- **Đồng bộ lịch sử từ điện thoại:** Quy trình 3 bước trực quan, đồng bộ hàng trăm hội thoại trong một phiên và có thể mở lại bất cứ lúc nào trong *Cài đặt → Dữ liệu*.
+- **Đồng bộ lịch sử từ điện thoại:** Quy trình 3 bước trực quan, đồng bộ hàng trăm hội thoại trong một phiên và có thể mở lại bất cứ lúc nào trong *Cài đặt → Riêng tư & Đồng bộ*.
 - **Tự động cập nhật (Auto-Updater):** Kiểm tra và cài bản mới trực tiếp từ GitHub Releases trong mục *Cài đặt → Hệ thống*, xác thực toàn vẹn bằng **SHA-256 + chữ ký số Ed25519**.
 
 ---

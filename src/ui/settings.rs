@@ -84,7 +84,7 @@ impl SettingsTab {
     fn label(self, lang: Lang) -> &'static str {
         match self {
             Self::General => t(lang, "Chung", "General"),
-            Self::Privacy => t(lang, "Riêng tư", "Privacy"),
+            Self::Privacy => t(lang, "Riêng tư & Đồng bộ", "Privacy & Sync"),
             Self::Sound => t(lang, "Âm thanh", "Sound"),
             Self::QuickReply => t(lang, "Phản hồi", "Quick Reply"),
             Self::System => t(lang, "Hệ thống", "System"),
@@ -124,8 +124,8 @@ impl SettingsTab {
             ),
             Self::Privacy => t(
                 lang,
-                "Khoá ứng dụng và quyền riêng tư",
-                "App lock and privacy controls",
+                "Khoá ứng dụng, quyền riêng tư và đồng bộ tin nhắn",
+                "App lock, privacy controls and message sync",
             ),
             Self::Sound => t(
                 lang,
@@ -3785,47 +3785,69 @@ impl SettingsModalView {
                 div()
                     .w_full()
                     .px(px(12.0))
-                    .py(px(7.5))
-                    .rounded(px(11.0))
-                    .bg(pal.surface2)
+                    .py(px(10.0))
+                    .rounded(px(12.0))
+                    .bg(pal.surface)
                     .border_1()
                     .border_color(pal.border)
                     .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .child(icon(IconKind::Folder, 16.0, pal.accent_fg))
+                    .flex_col()
+                    .gap(px(9.0))
                     .child(
                         div()
-                            .flex_1()
-                            .min_w(px(0.0))
+                            .w_full()
                             .flex()
-                            .flex_col()
-                            .gap(px(2.0))
+                            .items_center()
+                            .gap(px(10.0))
                             .child(
                                 div()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(pal.text)
-                                    .child(t(
-                                        lang,
-                                        "Thư mục tải xuống mặc định",
-                                        "Default download folder",
-                                    )),
+                                    .size(px(30.0))
+                                    .rounded(px(8.0))
+                                    .bg(pal.accent_soft)
+                                    .border_1()
+                                    .border_color(pal.accent_border)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .child(icon(IconKind::Folder, 15.0, pal.accent_fg)),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.0))
-                                    .text_color(pal.muted)
-                                    .truncate()
-                                    .child(eff_str),
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.text)
+                                            .whitespace_nowrap()
+                                            .truncate()
+                                            .child(t(
+                                                lang,
+                                                "Thư mục tải xuống mặc định",
+                                                "Default download folder",
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(pal.muted)
+                                            .truncate()
+                                            .child(eff_str),
+                                    ),
                             ),
                     )
                     .child(
                         div()
+                            .w_full()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(6.0))
-                            .flex_shrink_0()
                             .child(
                                 div()
                                     .id("set-dl-pick")
@@ -3940,77 +3962,9 @@ impl SettingsModalView {
                     )
         };
 
-        // Nút Đồng bộ tin nhắn từ điện thoại (#198): luôn chủ động đồng bộ lại được.
-        let st_sync = self.store.clone();
-        let sync_row = div()
-            .id("set-sync-from-phone")
-            .w_full()
-            .px(px(12.0))
-            .py(px(10.0))
-            .rounded(px(12.0))
-            .bg(pal.surface)
-            .border_1()
-            .border_color(pal.border)
-            .flex()
-            .items_center()
-            .gap(px(10.0))
-            .cursor_pointer()
-            .hover(move |s| s.border_color(pal.border_strong).bg(pal.surface2))
-            .on_click(move |_, _, cx| {
-                cx.stop_propagation();
-                st_sync.update(cx, |s, cx| {
-                    s.settings_open = false;
-                    s.sync_open = true;
-                    cx.notify();
-                });
-            })
-            .child(
-                div()
-                    .size(px(30.0))
-                    .rounded(px(8.0))
-                    .bg(pal.accent_soft)
-                    .border_1()
-                    .border_color(pal.accent_border)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .flex_shrink_0()
-                    .child(icon(IconKind::Sync, 15.0, pal.accent_fg)),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(pal.text)
-                            .whitespace_nowrap()
-                            .truncate()
-                            .child(t(lang, "Đồng bộ tin nhắn từ điện thoại", "Sync messages from phone")),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(pal.muted)
-                            .whitespace_normal()
-                            .child(t(
-                                lang,
-                                "Kéo lại lịch sử tin nhắn từ điện thoại bất cứ lúc nào",
-                                "Pull message history from your phone any time",
-                            )),
-                    ),
-            )
-            .child(icon(IconKind::ChevronRight, 15.0, pal.muted))
-            .into_any_element();
-
         if is_wide {
             // Giao diện & hiển thị giữ nguyên bề rộng thoáng (các control 282px không bị ép/rớt dòng),
-            // bên dưới chia 2 cột cân đối: Soạn thảo & thông báo | Tải xuống, lưu trữ & đồng bộ.
+            // bên dưới chia 2 cột cân đối: Soạn thảo & thông báo | Tải xuống & lưu trữ.
             div()
                 .w_full()
                 .flex()
@@ -4056,15 +4010,10 @@ impl SettingsModalView {
                                 .flex_col()
                                 .gap(px(8.0))
                                 .child(section_title(
-                                    t(
-                                        lang,
-                                        "Tải xuống, lưu trữ & đồng bộ",
-                                        "Downloads, storage & sync",
-                                    ),
+                                    t(lang, "Tải xuống & lưu trữ", "Downloads & storage"),
                                     pal,
                                 ))
-                                .child(downloads_card)
-                                .child(sync_row),
+                                .child(downloads_card),
                         ),
                 )
                 .into_any_element()
@@ -4091,16 +4040,11 @@ impl SettingsModalView {
                     div()
                         .mt(px(2.0))
                         .child(section_title(
-                            t(
-                                lang,
-                                "Tải xuống, lưu trữ & đồng bộ",
-                                "Downloads, storage & sync",
-                            ),
+                            t(lang, "Tải xuống & lưu trữ", "Downloads & storage"),
                             pal,
                         )),
                 )
                 .child(downloads_card)
-                .child(sync_row)
                 .into_any_element()
         }
     }
@@ -4580,6 +4524,89 @@ impl SettingsModalView {
             ))
             .child(account_seen_toggle);
 
+        // Nhóm riêng "Đồng bộ": lối vào chủ động đồng bộ tin nhắn từ điện thoại (#198),
+        // đặt gọn trên cùng cột trái phía trên Khoá ứng dụng.
+        let st_sync = self.store.clone();
+        let sync_section = div()
+            .w_full()
+            .pb(px(10.0))
+            .border_b_1()
+            .border_color(pal.line_soft)
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(section_title(t(lang, "Đồng bộ", "Sync"), pal))
+            .child(
+                div()
+                    .id("set-sync-from-phone")
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .rounded(px(12.0))
+                    .bg(pal.surface)
+                    .border_1()
+                    .border_color(pal.border)
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .cursor_pointer()
+                    .hover(move |s| s.border_color(pal.border_strong).bg(pal.surface2))
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        st_sync.update(cx, |s, cx| {
+                            s.settings_open = false;
+                            s.sync_open = true;
+                            cx.notify();
+                        });
+                    })
+                    .child(
+                        div()
+                            .size(px(30.0))
+                            .rounded(px(8.0))
+                            .bg(pal.accent_soft)
+                            .border_1()
+                            .border_color(pal.accent_border)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .child(icon(IconKind::Sync, 15.0, pal.accent_fg)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text)
+                                    .whitespace_nowrap()
+                                    .truncate()
+                                    .child(t(
+                                        lang,
+                                        "Đồng bộ tin nhắn từ điện thoại",
+                                        "Sync messages from phone",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(pal.muted)
+                                    .whitespace_normal()
+                                    .child(t(
+                                        lang,
+                                        "Kéo lại lịch sử tin nhắn từ điện thoại bất cứ lúc nào",
+                                        "Pull message history from your phone any time",
+                                    )),
+                            ),
+                    )
+                    .child(icon(IconKind::ChevronRight, 15.0, pal.muted)),
+            );
+
         if is_wide {
             div()
                 .w_full()
@@ -4594,6 +4621,7 @@ impl SettingsModalView {
                         .flex()
                         .flex_col()
                         .gap(px(9.0))
+                        .child(sync_section)
                         .child(pin_row)
                         .child(status_strip)
                         .child(info_note),
@@ -4606,6 +4634,7 @@ impl SettingsModalView {
                 .flex()
                 .flex_col()
                 .gap(px(9.0))
+                .child(sync_section)
                 .child(pin_row)
                 .child(shields_col)
                 .child(info_note)
