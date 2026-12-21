@@ -1013,7 +1013,10 @@ impl Render for ProfileModalView {
                                                 cx.stop_propagation();
                                                 st_storage.update(cx, |s, cx| {
                                                     s.profile_modal_open = false;
-                                                    s.storage_modal_open = true;
+                                                    s.settings_target_tab = Some(
+                                                        crate::ui::settings::SETTINGS_TAB_DATA_STORAGE,
+                                                    );
+                                                    s.settings_open = true;
                                                     cx.notify();
                                                 });
                                             })

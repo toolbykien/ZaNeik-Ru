@@ -28,6 +28,7 @@ use crate::ui::theme::{Palette, hex, hexa};
 
 pub struct StorageModalView {
     store: Entity<AppStore>,
+    embedded: bool,
     search_input: Entity<InputState>,
     summary: Option<AccountStorageSummary>,
     loading: bool,
@@ -45,6 +46,23 @@ pub struct StorageModalView {
 
 impl StorageModalView {
     pub fn new(store: Entity<AppStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::new_with_mode(store, false, window, cx)
+    }
+
+    pub fn new_embedded(
+        store: Entity<AppStore>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_with_mode(store, true, window, cx)
+    }
+
+    fn new_with_mode(
+        store: Entity<AppStore>,
+        embedded: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let lang = store.read(cx).lang();
         let ph = t(
             lang,
@@ -59,6 +77,7 @@ impl StorageModalView {
         });
         Self {
             store,
+            embedded,
             search_input,
             summary: None,
             loading: false,
@@ -71,6 +90,13 @@ impl StorageModalView {
             select_thumbs: false,
             select_legacy: false,
             _subs: vec![sub],
+        }
+    }
+
+    /// Gọi khi chuyển sang tab Quản lý dữ liệu trong Thiết lập để quét dữ liệu tài khoản.
+    pub fn ensure_loaded(&mut self, cx: &mut Context<Self>) {
+        if self.summary.is_none() && !self.loading {
+            self.reload_summary(cx);
         }
     }
 
@@ -470,11 +496,16 @@ impl Render for StorageModalView {
                 s.shell_settings.download_dir.clone(),
             )
         };
-        if !open {
-            self.was_open = false;
-            return div().into_any_element();
-        }
-        if !self.was_open {
+        if !self.embedded {
+            if !open {
+                self.was_open = false;
+                return div().into_any_element();
+            }
+            if !self.was_open {
+                self.was_open = true;
+                self.reload_summary(cx);
+            }
+        } else if !self.was_open {
             self.was_open = true;
             self.reload_summary(cx);
         }
@@ -1644,12 +1675,13 @@ impl Render for StorageModalView {
 
         let footer = div()
             .w_full()
-            .px(px(16.0))
+            .px(px(if self.embedded { 22.0 } else { 16.0 }))
             .py(px(11.0))
-            .rounded_b(px(15.0))
+            .when(!self.embedded, |d| d.rounded_b(px(15.0)))
+            .when(self.embedded, |d| d.rounded_br(px(15.0)))
             .border_t_1()
             .border_color(pal.border)
-            .bg(pal.surface)
+            .bg(if self.embedded { pal.bg2 } else { pal.surface })
             .flex()
             .items_center()
             .justify_between()
@@ -1713,6 +1745,35 @@ impl Render for StorageModalView {
                     ))
                     .child(clear_label),
             );
+
+        if self.embedded {
+            return div()
+                .w_full()
+                .flex_1()
+                .min_h(px(0.0))
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .id("storage-modal-scroll")
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .overflow_y_scroll()
+                        .px(px(22.0))
+                        .pt(px(14.0))
+                        .pb(px(14.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.0))
+                        .child(overview_card)
+                        .child(download_dir_card)
+                        .child(controls_row)
+                        .child(list_col),
+                )
+                .child(footer)
+                .into_any_element();
+        }
 
         let card = div()
             .w(px(max_w))

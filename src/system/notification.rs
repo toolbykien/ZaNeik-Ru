@@ -391,17 +391,51 @@ pub fn notify_incoming(msg: IncomingMessage) {
     let focused = super::tray::window_focused();
     let cfg = window_state::settings();
     let now = now_ms();
-    if should_play_incoming_sound(&cfg, focused, &msg, now) {
-        super::sound::play_notification_sound();
-    }
+    let play_sound = should_play_incoming_sound(&cfg, focused, &msg, now);
     let req = {
         let Ok(mut st) = state().lock() else {
+            if play_sound {
+                super::sound::play_notification_sound();
+            }
             return;
         };
         st.decide(&cfg, focused, &msg, now)
     };
-    let Some(req) = req else { return };
-    std::thread::spawn(move || show(&req));
+    if let Some(req) = req {
+        if cfg.use_system_notifications {
+            if play_sound {
+                super::sound::play_notification_sound();
+            }
+            std::thread::spawn(move || show(&req));
+        } else {
+            // Thông báo riêng của ZaNeik: phát sự kiện hiển thị popup và âm thanh đồng thời.
+            emit_custom_notification(&req);
+            if play_sound {
+                super::sound::play_notification_sound();
+            }
+        }
+    } else if play_sound {
+        super::sound::play_notification_sound();
+    }
+}
+
+fn emit_custom_notification(req: &NotificationRequest) {
+    if let Some(sink) = SINK.get() {
+        if let Ok(guard) = sink.lock() {
+            if let Some(tx) = guard.as_ref() {
+                let _ = tx.send((
+                    "system-event".to_string(),
+                    json!({
+                        "action": "custom-notify",
+                        "title": req.title,
+                        "body": req.body,
+                        "thread_id": req.thread_id,
+                        "is_summary": req.is_summary,
+                    }),
+                ));
+            }
+        }
+    }
 }
 
 /// Phát một notification hệ thống + nối callback click → `system-event`.

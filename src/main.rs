@@ -263,6 +263,7 @@ fn open_main_window(
         // để khi mở lại từ biểu tượng tray luôn khôi phục đúng hình học cửa sổ.
         let store_close = store_win.clone();
         window.on_window_should_close(cx, move |window, cx| {
+            system::SystemManager::set_window_focused(false);
             // Tự động tắt trình xem ảnh (Lightbox) khi ẩn cửa sổ xuống khay hệ thống.
             let mut closed_lb = false;
             store_close.update(cx, |s, cx| {
@@ -995,6 +996,9 @@ fn main() {
                         snap.clone(),
                         cx,
                     );
+                }
+                app::AppEvent::ShowCustomNotify(popup) => {
+                    ui::notify_window::show_custom_notification(store.clone(), popup.clone(), cx);
                 }
                 app::AppEvent::StartScreenshotCapture { exclude_zaneik } => {
                     let had_main_win = main_win_sub.borrow().is_some();

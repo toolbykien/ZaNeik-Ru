@@ -1901,7 +1901,10 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                 });
             }
 
-            let is_latest_in_thread = update_thread_from_message(store, &tid, &m, active, cx);
+            let win_focused = system::window_focused();
+            let active_viewed = active && win_focused;
+            let is_latest_in_thread =
+                update_thread_from_message(store, &tid, &m, active_viewed, cx);
 
             // Desktop notification + âm báo: bỏ qua tin của chính mình, hội
             // thoại tắt thông báo, tin offline replay/đã xem/tin cũ không
@@ -2011,6 +2014,7 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                     || tl.contains("nhắc hẹn")
                     || tl.contains("reminder")
             };
+            let msg_is_mine = m.mine;
             if active {
                 store.update(cx, |s, cx| {
                     let is_call_msg = m.kind == "chat.recommended"
@@ -2105,11 +2109,20 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                     cx.notify();
                 });
 
+                // Chỉ gửi trạng thái Đã xem khi người dùng thật sự đang mở và focus
+                // cửa sổ ZaNeik tại đúng hội thoại này; tuyệt đối không tự gửi Đã xem
+                // khi ứng dụng chạy ngầm / không focus lúc hiện thông báo.
                 let tid2 = tid.clone();
-                spawn_bg(async move {
-                    let _ = api::mark_seen(&tid2).await;
-                    api::clear_unread_local(&tid2).await;
-                });
+                if active_viewed {
+                    spawn_bg(async move {
+                        let _ = api::mark_seen(&tid2).await;
+                        api::clear_unread_local(&tid2).await;
+                    });
+                } else if !msg_is_mine {
+                    spawn_bg(async move {
+                        api::mark_delivered_bg(&tid2).await;
+                    });
+                }
             } else if m.mine && is_latest_in_thread {
                 let tid2 = tid.clone();
                 let msg_ts = m.ts;
@@ -2918,6 +2931,49 @@ pub fn handle_system_event(store: &Entity<AppStore>, payload: Value, cx: &mut Ap
                 .and_then(|x| x.as_bool())
                 .unwrap_or(false);
             crate::app::screenshot_actions::request_screenshot(store.clone(), exclude, cx);
+        }
+        "custom-notify" => {
+            static CUSTOM_NOTIFY_SEQ: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(1);
+            let thread_id = payload
+                .get("thread_id")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            let title = payload
+                .get("title")
+                .and_then(|x| x.as_str())
+                .unwrap_or("ZaNeik")
+                .to_string();
+            let body = payload
+                .get("body")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            let is_summary = payload
+                .get("is_summary")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            let (avatar, is_group) = {
+                let s = store.read(cx);
+                s.threads
+                    .iter()
+                    .find(|t| t.id == thread_id)
+                    .map(|t| (t.avatar.clone(), t.group))
+                    .unwrap_or_else(|| (String::new(), false))
+            };
+            let seq = CUSTOM_NOTIFY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            store.update(cx, |_, cx| {
+                cx.emit(AppEvent::ShowCustomNotify(crate::app::CustomNotifyPopup {
+                    seq,
+                    thread_id,
+                    title,
+                    body,
+                    avatar,
+                    is_group,
+                    is_summary,
+                }));
+            });
         }
         "hotkey-record" => {
             if let Some(combo) = payload.get("combo").and_then(|x| x.as_str()) {

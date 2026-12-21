@@ -361,6 +361,8 @@ pub struct ShellSettings {
     pub notify_hide_preview: bool,
     /// Hiện thông báo desktop ngay cả khi cửa sổ ZaNeik đang mở/focus.
     pub notify_when_focused: bool,
+    /// Dùng trung tâm thông báo hệ thống của HĐH thay cho popup riêng của ZaNeik (mặc định `false`).
+    pub use_system_notifications: bool,
     /// Bấm X thì ẩn xuống tray thay vì thoát (chỉ áp dụng khi tray khả dụng).
     pub minimize_to_tray: bool,
     /// Chỉ khởi động ẩn khi còn phiên và khay hệ thống khả dụng.
@@ -473,6 +475,7 @@ impl Default for ShellSettings {
             notifications: true,
             notify_hide_preview: false,
             notify_when_focused: false,
+            use_system_notifications: false,
             minimize_to_tray: true,
             start_minimized: false,
             autostart: false,
@@ -548,6 +551,7 @@ impl ShellSettings {
                 | "notifications"
                 | "notify_hide_preview"
                 | "notify_when_focused"
+                | "use_system_notifications"
                 | "minimize_to_tray"
                 | "start_minimized"
                 | "autostart"
@@ -575,6 +579,7 @@ impl ShellSettings {
                         "notifications" => out.notifications = b,
                         "notify_hide_preview" => out.notify_hide_preview = b,
                         "notify_when_focused" => out.notify_when_focused = b,
+                        "use_system_notifications" => out.use_system_notifications = b,
                         "minimize_to_tray" => out.minimize_to_tray = b,
                         "start_minimized" => out.start_minimized = b,
                         "autostart" => out.autostart = b,
@@ -1456,6 +1461,7 @@ mod tests {
             notifications: false,
             notify_hide_preview: true,
             notify_when_focused: true,
+            use_system_notifications: false,
             minimize_to_tray: true,
             start_minimized: true,
             autostart: true,
@@ -1508,7 +1514,7 @@ mod tests {
         let json = serde_json::to_string(&s).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         let obj = v.as_object().unwrap();
-        assert_eq!(obj.len(), 45);
+        assert_eq!(obj.len(), 46);
         assert_eq!(v["show_info"], true);
         // 5 trường mới (S5) serialize/deserialize chuẩn.
         assert_eq!(v["screenshot_default_send"], false);
@@ -1541,6 +1547,7 @@ mod tests {
         assert_eq!(v["notifications"], false);
         assert_eq!(v["notify_hide_preview"], true);
         assert_eq!(v["notify_when_focused"], true);
+        assert_eq!(v["use_system_notifications"], false);
         assert_eq!(v["minimize_to_tray"], true);
         assert_eq!(v["start_minimized"], true);
         assert_eq!(v["autostart"], true);
