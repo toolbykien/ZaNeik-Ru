@@ -33,8 +33,15 @@ Không Electron · Không WebView · Nhẹ RAM · Một tệp thực thi gốc c
 
 ### Nhắn tin & Làm việc trọn vẹn
 - **Soạn thảo phong phú:** Hỗ trợ định dạng văn bản (`Aa` / ZStyle), dán HTML/Markdown giữ nguyên định dạng, nhắc tên (`@mention`), trả lời trích dẫn và biểu cảm (reaction).
-- **Media & Lightbox:** Gom cụm ảnh/video gọn gàng, trình xem **Lightbox** toàn màn hình (thu phóng, xoay ảnh, dải thumbnail), gửi/tải tệp dung lượng lớn, sticker động và bộ emoji đầy đủ.
+- **Media, Lightbox & Kéo thả đa tệp:** Gom cụm ảnh/video gọn gàng, trình xem **Lightbox** toàn màn hình (thu phóng, xoay ảnh, dải thumbnail, quét chữ OCR), **bấm xem trước ảnh/video/tệp chưa gửi** ngay trong khung soạn tin, kéo thả gửi nhiều tệp hoặc cả thư mục trực tiếp vào khung chat, sticker động và bộ emoji đầy đủ.
+- **Thao tác hàng loạt & Tìm kiếm nhanh:** Quét chọn nhiều tin nhắn không giới hạn (kéo chọn dải, `Ctrl/Cmd + click`, `Shift + click`), đánh dấu tất cả đã đọc đồng bộ trực tiếp máy chủ Zalo, tìm kiếm nổi trong hội thoại (`Ctrl/Cmd + F`), tìm toàn cục (`Ctrl/Cmd + Shift + F`) và tuỳ biến toàn bộ phím tắt trong **Cài đặt → Phím tắt**.
 - **Cộng tác nhóm:** Bình chọn nhóm (**Poll**) hỗ trợ nhân bản nhanh, nhắc hẹn (**Reminders**), giao việc (**Todos**), thẻ OA và mã **VietQR**.
+
+### Chụp màn hình & Nhận diện chữ (OCR 100% cục bộ)
+- **Chụp & chỉnh sửa màn hình 2 chế độ (toàn hệ thống):** Hỗ trợ chụp kèm hoặc ẩn cửa sổ ZaNeik, hoạt động cả khi chạy ngầm dưới khay hệ thống với phím tắt tuỳ chỉnh (bao gồm gán duy nhất phím `PrtSc`).
+- **Công cụ chú thích & căn chỉnh chuyên sâu:** Kính lúp phóng đại (cuộn chuột đổi độ phóng, phím mũi tên căn từng pixel), viền mảnh vùng chọn kèm con trỏ đổi kích thước theo hướng, thanh công cụ kéo thả tự do trong phiên chụp và bộ chú thích đầy đủ (hình chữ nhật, elip, mũi tên, đường thẳng, bút tự do, bút dạ quang, văn bản hỗ trợ bộ gõ tiếng Việt, bong bóng thoại, đánh số bước, làm mờ/khảm).
+- **Xuất nhanh đa nền tảng:** Sao chép clipboard bền vững trên cả Linux (Wayland/X11), Windows và macOS, lưu PNG, đính kèm vào khung chat hoặc gửi ngay.
+- **OCR cục bộ & đa ngôn ngữ:** Nhận diện chữ trực tiếp ngay trong trình chụp màn hình, cửa sổ Lightbox và menu chuột phải (không gửi ảnh ra máy chủ ngoài). macOS dùng **Apple Vision** sẵn có (0 MB); Windows và Linux dùng **PP-OCRv5** cục bộ hỗ trợ tải theo nhu cầu 5 gói ngôn ngữ (*Việt/Anh, Trung/Nhật, Hàn, Nga/Cyrillic, Thái*) kèm xác thực **SHA-256**.
 
 ### Nghe gọi 1:1 & Họp nhóm
 - **Engine VoIP thuần Rust:** Hỗ trợ codec **Opus**, **H.264**, **SRTP/Zavi SFU** cho cả gọi 1:1 và họp nhóm.
@@ -44,13 +51,13 @@ Không Electron · Không WebView · Nhẹ RAM · Một tệp thực thi gốc c
 - **Kiểm soát trạng thái hiển thị:** Chặn gửi trạng thái *Đang soạn tin*, *Đã nhận*, *Đã xem*.
 - **Thông báo thông minh:** Tự động tắt âm báo khi cửa sổ đang mở và bạn đang xem đúng hội thoại có tin nhắn mới; vẫn phát tiếng khi ở hội thoại khác hoặc khi cửa sổ đang ẩn/thu nhỏ.
 - **Lưu tin nhắn đã thu hồi:** Giữ lại nội dung tin nhắn bị thu hồi và thùng rác ngay trên thanh điều hướng.
-- **Khóa ứng dụng & Ẩn hội thoại:** Bảo vệ ứng dụng bằng **mã PIN 4, 6 hoặc 8 chữ số (Argon2id)** kèm khung chấm tự mở rộng và xác thực hệ điều hành; hỗ trợ ẩn hội thoại bằng mã PIN mở nhanh trực tiếp từ ô tìm kiếm.
+- **Khóa ứng dụng & Ẩn hội thoại:** Bảo vệ ứng dụng bằng **mã PIN 4, 6 hoặc 8 chữ số (Argon2id)** kèm khung chấm tự mở rộng và xác thực hệ điều hành; hỗ trợ ẩn hội thoại xác thực mã PIN trực tiếp với máy chủ Zalo, đồng bộ hai chiều khi bỏ ẩn từ điện thoại và lưu mốc xoá hội thoại bền vững.
 - **Mã hóa cục bộ AES-256:** Toàn bộ cơ sở dữ liệu được mã hóa bằng **SQLCipher AES-256**, khóa chủ lưu an toàn trong **OS Keyring** (Windows Credential Manager / Apple Keychain / Linux Secret Service), hỗ trợ tìm kiếm ngoại tuyến **FTS5 tiếng Việt không dấu < 50 ms**.
 
 ### Tiện ích thực tế & Tự động cập nhật
 - **Quản lý dung lượng:** Phân tách rõ tệp hội thoại, cache ảnh xem trước và CSDL tin nhắn; dọn sạch bộ đệm không làm mất lịch sử.
 - **Quản lý danh bạ:** Lọc bạn bè 0 tin nhắn, ít tương tác hoặc theo nhãn để dọn gọn danh sách.
-- **Đồng bộ lịch sử từ điện thoại:** Quy trình 3 bước trực quan, đồng bộ hàng trăm hội thoại trong một phiên.
+- **Đồng bộ lịch sử từ điện thoại:** Quy trình 3 bước trực quan, đồng bộ hàng trăm hội thoại trong một phiên và có thể mở lại bất cứ lúc nào trong *Cài đặt → Dữ liệu*.
 - **Tự động cập nhật (Auto-Updater):** Kiểm tra và cài bản mới trực tiếp từ GitHub Releases trong mục *Cài đặt → Hệ thống*, xác thực toàn vẹn bằng **SHA-256 + chữ ký số Ed25519**.
 
 ---
@@ -81,8 +88,8 @@ ZaNeik/
 │   ├── main.rs                 Khởi chạy GPUI + Tokio, quản lý cửa sổ chính & cửa sổ gọi
 │   ├── api.rs                  Lớp cầu nối bất đồng bộ giữa UI và AppCore
 │   ├── app/                    AppStore, event pump realtime, actions (chat/social/media/call)
-│   ├── ui/                     Thành phần giao diện thuần GPUI (rail, sidebar, chat, settings…)
-│   └── system/                 System tray, thông báo, âm thanh, window_state, updater (Ed25519)
+│   ├── ui/                     Thành phần giao diện thuần GPUI (rail, sidebar, chat, screenshot editor, settings…)
+│   └── system/                 System tray, global hotkey, chụp màn hình, OCR cục bộ, thông báo, updater (Ed25519)
 ├── crates/
 │   ├── zalo-core/              Giao thức lõi: login QR, mã hóa, HTTP envelope, WS, sync-v2, VoIP
 │   ├── zalo-app/               AppCore, SQLCipher AES-256 + FTS5, realtime, sync, call & media
