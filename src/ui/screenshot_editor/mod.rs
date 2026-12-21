@@ -1143,12 +1143,25 @@ impl ScreenshotEditorView {
         let (vp_w, vp_h) = Self::vp_dims(window);
         let lp = Self::log_pos(ev.position);
         let (ix, iy) = self.img_pos(lp, vp_w, vp_h);
+        let prev_cursor = if self.drag.is_none() && self.state.selection.is_some() {
+            Some(self.resolve_cursor(vp_w, vp_h, self.store.read(cx).shell_settings.ocr_enabled))
+        } else {
+            None
+        };
         self.hover_log = Some(lp);
         self.state.cursor_img = (ix, iy);
         let shift = ev.modifiers.shift;
 
         let Some(drag) = self.drag.clone() else {
-            cx.notify();
+            if let Some(old_c) = prev_cursor {
+                let new_c =
+                    self.resolve_cursor(vp_w, vp_h, self.store.read(cx).shell_settings.ocr_enabled);
+                if new_c != old_c {
+                    cx.notify();
+                }
+            } else {
+                cx.notify();
+            }
             return;
         };
         match drag {

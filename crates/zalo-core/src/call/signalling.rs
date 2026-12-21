@@ -76,6 +76,7 @@ pub fn opcode_path(op: i32) -> Option<&'static str> {
     })
 }
 
+#[derive(Clone, Debug)]
 pub struct Signalling {
     pub host: String,
 }

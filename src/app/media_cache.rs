@@ -391,6 +391,7 @@ pub fn release_after_lightbox() {
 /// - GIỮ NGUYÊN avatar (10 MB) + emoji + ~8–12 ảnh đang xem gần nhất để mở lại từ tray 0ms không chớp!
 pub fn trim_for_tray() {
     LIGHTBOX_GEN.fetch_add(1, Ordering::SeqCst);
+    crate::system::ocr::clear_runtime_cache();
     let mut dropped = Vec::new();
     if let Ok(mut g) = cache().lock() {
         g.lightbox_hd.clear(&mut dropped);
@@ -403,6 +404,7 @@ pub fn trim_for_tray() {
         }
     }
     enqueue_drops(dropped);
+    schedule_background_purge();
 }
 
 pub fn clear_cache() {

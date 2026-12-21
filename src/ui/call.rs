@@ -178,11 +178,12 @@ impl CallPillView {
 
 impl Render for CallPillView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (lang, theme, call_opt, grp_opt) = {
+        let (lang, theme, active_tid, call_opt, grp_opt) = {
             let s = self.store.read(cx);
             (
                 s.lang(),
                 s.shell_settings.theme.clone(),
+                s.active.clone(),
                 s.call_state.clone(),
                 s.group_call.clone(),
             )
@@ -194,14 +195,32 @@ impl Render for CallPillView {
             Group(GroupUi),
         }
 
+        let matches_active_thread = |call_tid: &str| -> bool {
+            let Some(cur) = active_tid.as_deref() else {
+                return false;
+            };
+            let ct = call_tid.trim();
+            let at = cur.trim();
+            !ct.is_empty()
+                && (ct == at
+                    || (!ct.is_empty()
+                        && !at.is_empty()
+                        && ct.trim_start_matches('g') == at.trim_start_matches('g')))
+        };
+
         let active_pill = if let Some(c) = call_opt {
-            if !matches!(c.state.as_str(), "incoming" | "ended" | "incoming-ended") {
+            if !matches!(c.state.as_str(), "incoming" | "ended" | "incoming-ended")
+                && matches_active_thread(&c.peer_uid)
+            {
                 Some(ActivePill::OneToOne(c))
             } else {
                 None
             }
         } else if let Some(g) = grp_opt {
-            if !g.incoming() && !matches!(g.state.as_str(), "ended" | "incoming-ended") {
+            if !g.incoming()
+                && !matches!(g.state.as_str(), "ended" | "incoming-ended")
+                && matches_active_thread(&g.conv_id)
+            {
                 Some(ActivePill::Group(g))
             } else {
                 None

@@ -2531,6 +2531,7 @@ pub struct CallUi {
     pub cam_on: bool,
     pub sharing_screen: bool,
     pub peer_cam_on: bool,
+    pub peer_cam_off_ms: i64,
     pub peer_muted: bool,
     pub muted: bool,
     pub speaker_off: bool,

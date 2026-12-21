@@ -5933,8 +5933,39 @@ fn render_thread_row(
         );
     }
 
+    let has_ongoing_call_elsewhere = if !active {
+        let s = store.read(cx);
+        let call_tid = if let Some(c) = s.call_state.as_ref() {
+            if !matches!(c.state.as_str(), "ended" | "incoming-ended") {
+                Some(c.peer_uid.as_str())
+            } else {
+                None
+            }
+        } else if let Some(g) = s.group_call.as_ref() {
+            if !matches!(g.state.as_str(), "ended" | "incoming-ended") {
+                Some(g.conv_id.as_str())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        call_tid.is_some_and(|ct| {
+            let ct = ct.trim();
+            let at = thread.id.trim();
+            !ct.is_empty()
+                && (ct == at
+                    || (!at.is_empty()
+                        && ct.trim_start_matches('g') == at.trim_start_matches('g')))
+        })
+    } else {
+        false
+    };
+
     let row_bg = if active {
         pal.accent_soft
+    } else if has_ongoing_call_elsewhere {
+        hexa(0x22c55e, if pal.is_dark { 0.10 } else { 0.08 })
     } else {
         gpui::transparent_black()
     };
@@ -5944,11 +5975,15 @@ fn render_thread_row(
         } else {
             hexa(pal.accent_rgb, 0.24)
         }
+    } else if has_ongoing_call_elsewhere {
+        hexa(0x22c55e, 0.85)
     } else {
         gpui::transparent_black()
     };
     let hover_bg = if active {
         pal.accent_soft
+    } else if has_ongoing_call_elsewhere {
+        hexa(0x22c55e, if pal.is_dark { 0.16 } else { 0.13 })
     } else if pal.is_dark {
         hexa(0xffffff, 0.045)
     } else {
@@ -5960,6 +5995,96 @@ fn render_thread_row(
     let st_right = store.clone();
     let tid_right = tid.clone();
 
+    let row_card = div()
+        .id(ElementId::Name(SharedString::from(format!(
+            "{id_prefix}-{tid}"
+        ))))
+        .w_full()
+        .h_full()
+        .overflow_hidden()
+        .px(px(9.0))
+        .rounded(px(11.0))
+        .bg(row_bg)
+        .border_1()
+        .border_color(row_border)
+        .flex()
+        .items_center()
+        .gap(px(10.0))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            st_left.update(cx, |s, cx| {
+                s.thread_menu = None;
+                if from_search {
+                    push_recent_search(s, tid_left.clone());
+                    s.search_open = false;
+                    s.search.clear();
+                    s.pin_check_query.clear();
+                    s.pin_matched_tids.clear();
+                    s.pin_check_gen = s.pin_check_gen.wrapping_add(1);
+                    s.search_scope = 0;
+                    s.search_msg_filter = None;
+                    s.global_msg_search_hits.clear();
+                    s.global_msg_search_limit = 20;
+                    cx.notify();
+                }
+            });
+            chat_actions::select_thread(st_left.clone(), tid_left.clone(), cx);
+        })
+        .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
+            cx.stop_propagation();
+            let x = logical(ev.position.x) as f64;
+            let y = logical(ev.position.y) as f64;
+            st_right.update(cx, |s, cx| {
+                s.thread_mute_sub = false;
+                s.thread_menu = Some((tid_right.clone(), x, y));
+                cx.notify();
+            });
+        })
+        .child(avatar_btn)
+        .child(meta_col)
+        .when(has_ongoing_call_elsewhere, |d| {
+            d.child(
+                div()
+                    .size(px(24.0))
+                    .rounded_full()
+                    .bg(hexa(0x22c55e, 0.2))
+                    .border_1()
+                    .border_color(hexa(0x22c55e, 0.55))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .child(icon(IconKind::Phone, 12.5, pal.green)),
+            )
+        });
+
+    let row_el: AnyElement = if has_ongoing_call_elsewhere && super::common::is_main_window_active() {
+        let anim_id = ElementId::Name(SharedString::from(format!(
+            "call-ring-border-{id_prefix}-{tid}"
+        )));
+        row_card
+            .border_2()
+            .with_animation(
+                anim_id,
+                gpui::Animation::new(std::time::Duration::from_millis(1100)).repeat(),
+                |el, delta| {
+                    let wave = (delta * std::f32::consts::PI).sin();
+                    let alpha = 0.25 + 0.70 * wave;
+                    el.border_color(hexa(0x22c55e, alpha))
+                },
+            )
+            .into_any_element()
+    } else if has_ongoing_call_elsewhere {
+        row_card
+            .border_2()
+            .border_color(hexa(0x22c55e, 0.72))
+            .into_any_element()
+    } else {
+        row_card.into_any_element()
+    };
+
     div()
         .w_full()
         .h(px(THREAD_ROW_HEIGHT_PX))
@@ -5967,57 +6092,7 @@ fn render_thread_row(
         .overflow_hidden()
         .px(px(7.0))
         .py(px(1.0))
-        .child(
-            div()
-                .id(ElementId::Name(SharedString::from(format!(
-                    "{id_prefix}-{tid}"
-                ))))
-                .w_full()
-                .h_full()
-                .overflow_hidden()
-                .px(px(9.0))
-                .rounded(px(11.0))
-                .bg(row_bg)
-                .border_1()
-                .border_color(row_border)
-                .flex()
-                .items_center()
-                .gap(px(10.0))
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover_bg))
-                .on_click(move |_, _, cx| {
-                    cx.stop_propagation();
-                    st_left.update(cx, |s, cx| {
-                        s.thread_menu = None;
-                        if from_search {
-                            push_recent_search(s, tid_left.clone());
-                            s.search_open = false;
-                            s.search.clear();
-                            s.pin_check_query.clear();
-                            s.pin_matched_tids.clear();
-                            s.pin_check_gen = s.pin_check_gen.wrapping_add(1);
-                            s.search_scope = 0;
-                            s.search_msg_filter = None;
-                            s.global_msg_search_hits.clear();
-                            s.global_msg_search_limit = 20;
-                            cx.notify();
-                        }
-                    });
-                    chat_actions::select_thread(st_left.clone(), tid_left.clone(), cx);
-                })
-                .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
-                    cx.stop_propagation();
-                    let x = logical(ev.position.x) as f64;
-                    let y = logical(ev.position.y) as f64;
-                    st_right.update(cx, |s, cx| {
-                        s.thread_mute_sub = false;
-                        s.thread_menu = Some((tid_right.clone(), x, y));
-                        cx.notify();
-                    });
-                })
-                .child(avatar_btn)
-                .child(meta_col),
-        )
+        .child(row_el)
         .into_any_element()
 }
 

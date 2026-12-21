@@ -621,7 +621,7 @@ fn schedule_media_notify(store: &Entity<AppStore>, key: String, cx: &mut AsyncAp
         loop {
             MEDIA_NOTIFY_DIRTY.store(false, std::sync::atomic::Ordering::SeqCst);
             cx.background_executor()
-                .timer(std::time::Duration::from_millis(8))
+                .timer(std::time::Duration::from_millis(20))
                 .await;
             let _ = weak.update(cx, |s, cx| {
                 s.media_cache_rev = s.media_cache_rev.wrapping_add(1);
@@ -783,6 +783,17 @@ struct StickerPlaySession {
     loops: u32,
 }
 
+static MAIN_WINDOW_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_main_window_active(active: bool) {
+    MAIN_WINDOW_ACTIVE.store(active, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn is_main_window_active() -> bool {
+    MAIN_WINDOW_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 static STICKER_PLAYS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, StickerPlaySession>>> =
     std::sync::OnceLock::new();
 static STICKER_SEEN_ONCE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
@@ -834,9 +845,18 @@ fn ensure_sticker_ticker(store: &Entity<AppStore>, cx: &mut App) {
                 });
                 break;
             }
+            if !is_main_window_active() {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(250))
+                    .await;
+                continue;
+            }
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(next_ms as u64))
                 .await;
+            if !is_main_window_active() {
+                continue;
+            }
             let alive_store = weak
                 .update(cx, |s, cx| {
                     s.media_cache_rev = s.media_cache_rev.wrapping_add(1);
