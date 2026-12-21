@@ -4944,7 +4944,9 @@ pub fn render_person_card(
                                     cx.stop_propagation();
                                     st_st.update(cx, |s, cx| {
                                         s.person_card = None;
-                                        s.storage_modal_open = true;
+                                        s.settings_target_tab =
+                                            Some(crate::ui::settings::SETTINGS_TAB_DATA_STORAGE);
+                                        s.settings_open = true;
                                         cx.notify();
                                     });
                                 })

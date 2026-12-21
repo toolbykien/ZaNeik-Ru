@@ -2753,6 +2753,20 @@ pub enum AppEvent {
     LightboxRunOcr,
     /// Nhận phím đặc biệt (vd `PrtSc` trên Windows) từ trình lắng nghe hệ thống khi đang ghi phím tắt.
     RecordHotkey(String),
+    /// Hiển thị cửa sổ popup thông báo riêng của ZaNeik (góc dưới-phải màn hình).
+    ShowCustomNotify(CustomNotifyPopup),
+}
+
+/// Dữ liệu hiển thị trên cửa sổ popup thông báo riêng của ZaNeik.
+#[derive(Clone, Debug)]
+pub struct CustomNotifyPopup {
+    pub seq: u64,
+    pub thread_id: String,
+    pub title: String,
+    pub body: String,
+    pub avatar: String,
+    pub is_group: bool,
+    pub is_summary: bool,
 }
 
 /// Phiên chụp màn hình đang chờ xử lý (Slice S6: đính kèm ngay; S7 mở editor overlay).

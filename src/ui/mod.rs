@@ -19,6 +19,7 @@ pub mod login;
 pub mod media;
 pub mod menu;
 pub mod modals;
+pub mod notify_window;
 pub mod ocr_popup;
 pub mod picker;
 pub mod profile;
@@ -132,7 +133,6 @@ pub struct RootShell {
     call_pill: Entity<call::CallPillView>,
     profile_modal: Entity<profile::ProfileModalView>,
     settings_modal: Entity<settings::SettingsModalView>,
-    storage_modal: Entity<storage_modal::StorageModalView>,
     contact_manager: Entity<contact_manager::ContactManagerModalView>,
     lightbox: Entity<lightbox::LightboxView>,
     modals: Entity<modals::GlobalModalsView>,
@@ -210,8 +210,6 @@ impl RootShell {
         let profile_modal = cx.new(|cx| profile::ProfileModalView::new(store.clone(), window, cx));
         let settings_modal =
             cx.new(|cx| settings::SettingsModalView::new(store.clone(), window, cx));
-        let storage_modal =
-            cx.new(|cx| storage_modal::StorageModalView::new(store.clone(), window, cx));
         let contact_manager =
             cx.new(|cx| contact_manager::ContactManagerModalView::new(store.clone(), window, cx));
         let lightbox = cx.new(|cx| lightbox::LightboxView::new(store.clone(), cx));
@@ -279,6 +277,7 @@ impl RootShell {
                 | AppEvent::FocusGlobalSearch
                 | AppEvent::LightboxRunOcr
                 | AppEvent::RecordHotkey(_)
+                | AppEvent::ShowCustomNotify(_)
                 | AppEvent::StartScreenshotCapture { .. } => {}
             },
         ));
@@ -409,7 +408,6 @@ impl RootShell {
             call_pill,
             profile_modal,
             settings_modal,
-            storage_modal,
             contact_manager,
             lightbox,
             modals,
@@ -1542,7 +1540,7 @@ impl Render for RootShell {
             drop_color_mode, cfg_drop_y_ratio, bubble_ttl_ms, bubble_timer_bar, sticker_open, toast, toast_error,
             person_card, group_popup_open, create_group_open, invite_group_open,
             group_call_pick_open, group_call_invite_open, profile_modal_open,
-            settings_open, sync_open, storage_modal_open, contact_manager_open, lightbox_open,
+            settings_open, sync_open, contact_manager_open, lightbox_open,
             send_card_open, lang) = {
             let s = self.store.read(cx);
             (
@@ -1583,7 +1581,6 @@ impl Render for RootShell {
                 s.profile_modal_open,
                 s.settings_open,
                 s.sync_open,
-                s.storage_modal_open,
                 s.contact_manager_open.is_some(),
                 s.lightbox.is_some(),
                 s.send_card_open,
@@ -2568,12 +2565,6 @@ impl Render for RootShell {
         }
         if sync_open {
             root = root.child(settings::render_sync_modal(&self.store, window, cx));
-        }
-        if storage_modal_open {
-            root = root.child(
-                gpui::deferred(storage_modal::render_storage_modal(&self.storage_modal))
-                    .with_priority(35),
-            );
         }
         if contact_manager_open {
             root = root.child(
