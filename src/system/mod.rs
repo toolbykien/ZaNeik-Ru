@@ -5,12 +5,17 @@
 pub mod appicon;
 pub mod auth;
 pub mod dock_badge;
+pub mod global_hotkey;
 pub mod notification;
+pub mod ocr;
+pub mod screenshot;
 pub mod single_instance;
 pub mod sound;
 pub mod voice;
 pub mod tray;
 pub mod updater;
+#[cfg(target_os = "windows")]
+pub(crate) mod window_caption;
 pub mod window_state;
 pub mod zalo_emoji_font;
 
@@ -101,7 +106,8 @@ impl SystemManager {
         sound::prepare(&sound::sounds_dir());
         ensure_bundled_emoji_assets_in(&window_state::shell_data_dir());
         appicon::ensure_installed();
-        tray::install(event_tx);
+        tray::install(event_tx.clone());
+        global_hotkey::install(event_tx);
     }
 
     /// Tổng unread: cập nhật tray icon badge + DBus Unity LauncherEntry dock badge.
@@ -115,7 +121,12 @@ impl SystemManager {
     }
 
     pub fn update_shell_settings(patch: serde_json::Value) -> window_state::ShellSettings {
-        window_state::update_settings(&patch)
+        let touches_hotkeys = patch.get("hotkeys").is_some();
+        let next = window_state::update_settings(&patch);
+        if touches_hotkeys {
+            global_hotkey::reload();
+        }
+        next
     }
 
     pub fn set_window_focused(focused: bool) {

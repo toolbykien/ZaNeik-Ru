@@ -436,6 +436,14 @@ mod platform {
                 }
                 .into(),
                 StandardItem {
+                    label: t(lang, "Chụp màn hình", "Take screenshot").to_string(),
+                    activate: Box::new(|this: &mut Self| {
+                        this.emit(json!({ "action": "screenshot", "exclude_zaneik": true }));
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+                StandardItem {
                     label: t(lang, "Cài đặt", "Settings").to_string(),
                     activate: Box::new(|this: &mut Self| {
                         this.emit(json!({ "action": "open-settings" }));
@@ -546,6 +554,7 @@ mod platform {
     const CMD_SHOW_MAIN: usize = 1001;
     const CMD_SETTINGS: usize = 1002;
     const CMD_QUIT: usize = 1003;
+    const CMD_SCREENSHOT: usize = 1004;
 
     /// Cỡ icon tray trên Windows theo DPI hiện hành (`SM_CXSMICON`), tối thiểu 32px
     /// để icon hiển thị to rõ và sắc nét dưới khay hệ thống.
@@ -645,10 +654,12 @@ mod platform {
             return;
         }
         let lbl_open = wide_nul(t(lang, "Mở ZaNeik", "Open ZaNeik"));
+        let lbl_shot = wide_nul(t(lang, "Chụp màn hình", "Take screenshot"));
         let lbl_settings = wide_nul(t(lang, "Cài đặt", "Settings"));
         let lbl_quit = wide_nul(t(lang, "Thoát", "Quit"));
 
         AppendMenuW(hmenu, MF_STRING, CMD_SHOW_MAIN, lbl_open.as_ptr());
+        AppendMenuW(hmenu, MF_STRING, CMD_SCREENSHOT, lbl_shot.as_ptr());
         AppendMenuW(hmenu, MF_STRING, CMD_SETTINGS, lbl_settings.as_ptr());
         AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
         AppendMenuW(hmenu, MF_STRING, CMD_QUIT, lbl_quit.as_ptr());
@@ -670,6 +681,7 @@ mod platform {
 
         match cmd {
             CMD_SHOW_MAIN => emit_action(json!({ "action": "show-main" })),
+            CMD_SCREENSHOT => emit_action(json!({ "action": "screenshot", "exclude_zaneik": true })),
             CMD_SETTINGS => emit_action(json!({ "action": "open-settings" })),
             CMD_QUIT => {
                 crate::system::mark_quitting();

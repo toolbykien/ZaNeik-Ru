@@ -57,6 +57,106 @@ pub fn refresh_threads_now(store: Entity<AppStore>, cx: &mut App) {
     .detach();
 }
 
+/// Thu thập ID hội thoại cần đồng bộ "đã đọc" lên máy chủ khi đánh dấu tất cả
+/// từ tab Thông báo (#188): mọi hội thoại thường chưa đọc cộng thêm các hội
+/// thoại gắn với thông báo loại `unread`. Tuyệt đối bỏ qua hội thoại ẩn
+/// (`hidden == true`), loại rỗng/trùng và giữ thứ tự ổn định.
+pub(crate) fn collect_unread_visible_thread_ids(
+    threads: &[api::Thread],
+    notifications: &[api::NotificationItem],
+) -> Vec<String> {
+    let hidden_set: HashSet<&str> = threads
+        .iter()
+        .filter(|th| th.hidden)
+        .map(|th| th.id.as_str())
+        .collect();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+    let push = |tid: &str, out: &mut Vec<String>, seen: &mut HashSet<String>| {
+        if !tid.is_empty() && seen.insert(tid.to_string()) {
+            out.push(tid.to_string());
+        }
+    };
+    for th in threads {
+        if !th.hidden && th.unread > 0 {
+            push(&th.id, &mut out, &mut seen);
+        }
+    }
+    for n in notifications {
+        if n.kind == "unread" && !hidden_set.contains(n.thread_id.as_str()) {
+            push(&n.thread_id, &mut out, &mut seen);
+        }
+    }
+    out
+}
+
+/// Đánh dấu tất cả thông báo và hội thoại là đã đọc (#188): cập nhật lạc quan
+/// trên UI ngay, đồng bộ `api::mark_seen` + `api::clear_unread_local` lên máy
+/// chủ cho từng hội thoại thường chưa đọc (bỏ qua hội thoại ẩn) ở nền.
+pub fn mark_all_notifications_read_now(store: Entity<AppStore>, cx: &mut App) {
+    let outcome = store.update(cx, |s, cx| {
+        if !s.logged_in {
+            return None;
+        }
+        let sess_gen = s.session_gen;
+        let tids = collect_unread_visible_thread_ids(&s.threads, &s.notifications);
+        s.mark_all_notifs_read();
+        let tid_set: HashSet<&str> = tids.iter().map(|tid| tid.as_str()).collect();
+        for th in &mut s.threads {
+            if tid_set.contains(th.id.as_str()) {
+                th.unread = 0;
+            }
+        }
+        for tid in &tids {
+            s.unread_mentions.remove(tid);
+        }
+        s.sync_unread_badge();
+        let lang = s.lang();
+        s.show_toast(
+            t(
+                lang,
+                "Đã đánh dấu tất cả thông báo và hội thoại là đã đọc",
+                "Marked all notifications and conversations as read",
+            ),
+            false,
+            cx,
+        );
+        cx.notify();
+        Some((sess_gen, tids))
+    });
+    let Some((sess_gen, tids)) = outcome else {
+        return;
+    };
+    if tids.is_empty() {
+        return;
+    }
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let _ = spawn_bg(async move {
+            let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+            let mut handles = Vec::with_capacity(tids.len());
+            for tid in tids {
+                let sem = sem.clone();
+                handles.push(tokio::spawn(async move {
+                    let _permit = sem.acquire_owned().await;
+                    let _ = api::mark_seen(&tid).await;
+                    api::clear_unread_local(&tid).await;
+                }));
+            }
+            for handle in handles {
+                let _ = handle.await;
+            }
+        })
+        .await;
+        store.update(cx, |s, cx| {
+            if s.logged_in && s.session_gen == sess_gen {
+                s.sync_unread_badge();
+                cx.notify();
+            }
+        });
+    })
+    .detach();
+}
+
 /// Xác thực bất đồng bộ + debounce 150ms cho ô tìm kiếm mã PIN 4 chữ số của trò chuyện ẩn (`[CRIT-05]`).
 pub fn schedule_pin_search_verify(store: Entity<AppStore>, query: String, cx: &mut App) {
     let q = query.trim().to_string();
@@ -3275,4 +3375,49 @@ pub fn todo_from_msg(store: Entity<AppStore>, idx: usize, cx: &mut App) {
         (content, s.active.clone())
     };
     todo_create_now(store, content, tid, cx);
+}
+
+#[cfg(test)]
+mod mark_all_read_tests {
+    use super::*;
+
+    fn thread(id: &str, unread: i64, hidden: bool) -> api::Thread {
+        api::Thread {
+            id: id.to_string(),
+            unread,
+            hidden,
+            ..Default::default()
+        }
+    }
+
+    fn notif(id: &str, kind: &str, thread_id: &str) -> api::NotificationItem {
+        api::NotificationItem {
+            id: id.to_string(),
+            kind: kind.to_string(),
+            thread_id: thread_id.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn collect_skips_hidden_and_read_threads_and_dedups_notifications() {
+        let threads = vec![
+            thread("t1", 3, false),
+            thread("t2", 0, false),
+            thread("t3", 5, true),
+            thread("t4", 1, false),
+        ];
+        let notifications = vec![
+            notif("n1", "unread", "t4"),
+            notif("n2", "unread", "t3"),
+            notif("n3", "unread", "t5"),
+            notif("n4", "friend_req", "t2"),
+            notif("n5", "unread", ""),
+            notif("n6", "unread", "t5"),
+        ];
+        assert_eq!(
+            collect_unread_visible_thread_ids(&threads, &notifications),
+            vec!["t1".to_string(), "t4".to_string(), "t5".to_string()]
+        );
+    }
 }

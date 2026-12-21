@@ -221,6 +221,14 @@ pub fn current_ui_font_family() -> &'static str {
     }
 }
 
+/// Byte font Be Vietnam Pro Regular nhúng sẵn (dùng chung cho UI + rasterizer ảnh chụp).
+pub const BE_VIETNAM_PRO_REGULAR: &[u8] =
+    include_bytes!("../../assets/fonts/BeVietnamPro-Regular.ttf");
+
+/// Byte font Be Vietnam Pro Bold nhúng sẵn (dùng chung cho UI + rasterizer ảnh chụp).
+pub const BE_VIETNAM_PRO_BOLD: &[u8] =
+    include_bytes!("../../assets/fonts/BeVietnamPro-Bold.ttf");
+
 /// Nạp sẵn 8 face tĩnh OFL (4 Inter + 4 Be Vietnam Pro) để người dùng đổi phông tức thì
 /// trong Cài đặt → Chung mà không phụ thuộc font cài sẵn trên máy.
 pub fn bundled_ui_fonts() -> Vec<Cow<'static, [u8]>> {
@@ -229,10 +237,10 @@ pub fn bundled_ui_fonts() -> Vec<Cow<'static, [u8]>> {
         Cow::Borrowed(include_bytes!("../../assets/fonts/Inter-Medium.ttf")),
         Cow::Borrowed(include_bytes!("../../assets/fonts/Inter-SemiBold.ttf")),
         Cow::Borrowed(include_bytes!("../../assets/fonts/Inter-Bold.ttf")),
-        Cow::Borrowed(include_bytes!("../../assets/fonts/BeVietnamPro-Regular.ttf")),
+        Cow::Borrowed(BE_VIETNAM_PRO_REGULAR),
         Cow::Borrowed(include_bytes!("../../assets/fonts/BeVietnamPro-Medium.ttf")),
         Cow::Borrowed(include_bytes!("../../assets/fonts/BeVietnamPro-SemiBold.ttf")),
-        Cow::Borrowed(include_bytes!("../../assets/fonts/BeVietnamPro-Bold.ttf")),
+        Cow::Borrowed(BE_VIETNAM_PRO_BOLD),
     ]
 }
 
@@ -278,6 +286,7 @@ pub fn hexa(v: u32, a: f32) -> Hsla {
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
     pub is_dark: bool,
+    pub control_track: Hsla,
     pub bg: Hsla,
     pub bg2: Hsla,
     pub rail: Hsla,
@@ -385,6 +394,7 @@ pub fn dark_palette() -> Palette {
 
     Palette {
         is_dark: true,
+        control_track: hexa(0x080c14, 0.55),
         bg: hex(0x070a10),
         bg2: hex(0x0b0f17),
         rail: hex(if is_default {
@@ -478,6 +488,7 @@ pub fn light_palette() -> Palette {
 
     Palette {
         is_dark: false,
+        control_track: hex(0xf4f4f2),
         bg: hex(0xf4f4f2),
         bg2: hex(0xffffff),
         rail: hex(rail_rgb),
@@ -572,6 +583,7 @@ pub fn palette(theme: &str) -> Palette {
     match theme.trim().to_ascii_lowercase().as_str() {
         "sakura" => {
             let mut p = light_palette();
+            p.control_track = hex(0xf5ebf2);
             p.bg = hex(0xf7f0f5);
             p.bg2 = hex(0xfdfafc);
             p.panel2 = hex(0xfaf3f8);
@@ -644,6 +656,7 @@ pub fn palette(theme: &str) -> Palette {
         }
         "oled" => {
             let mut p = dark_palette();
+            p.control_track = hex(0x000000);
             p.bg = hex(0x000000);
             p.bg2 = hex(0x050608);
             p.panel2 = hex(0x080a0e);

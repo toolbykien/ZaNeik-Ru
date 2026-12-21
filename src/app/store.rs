@@ -307,6 +307,11 @@ pub struct AppStore {
     pub downloading_files: HashSet<String>,
     pub select_mode: bool,
     pub selected_msgs: Vec<usize>,
+    /// Mốc chọn cho Shift+Click / kéo chọn (#199): chỉ số tin nhắn neo dải chọn.
+    pub select_anchor: Option<usize>,
+    pub select_drag_active: bool,
+    pub select_drag_mode_add: bool,
+    pub select_drag_base: Vec<usize>,
     pub forward_batch: Option<Vec<usize>>,
     pub msg_preview_modal: Option<MsgPreviewModalState>,
 
@@ -320,6 +325,17 @@ pub struct AppStore {
     pub media_cache_rev: u64,
     /// Cảnh báo khi OS Keyring không khả dụng (phiên đang chạy an toàn ở chế độ chỉ lưu RAM).
     pub keyring_warning: Option<String>,
+
+    // --- Chụp màn hình (Slice S6) ---
+    pub screenshot_capturing: bool,
+    pub screenshot_session: Option<ScreenshotSession>,
+    pub screenshot_seq: u64,
+
+    // --- OCR cục bộ (Slice S8) ---
+    /// Tiến độ tải mô hình OCR đang chạy (hoặc lần tải lỗi gần nhất khi `failed` có giá trị).
+    pub ocr_download: Option<crate::system::ocr::OcrDownloadProgress>,
+    /// Tăng mỗi khi tải xong/xoá mô hình để Settings và Lightbox tự refresh.
+    pub ocr_model_rev: u64,
 }
 
 impl EventEmitter<AppEvent> for AppStore {}
@@ -605,6 +621,10 @@ impl AppStore {
             downloading_files: HashSet::new(),
             select_mode: false,
             selected_msgs: Vec::new(),
+            select_anchor: None,
+            select_drag_active: false,
+            select_drag_mode_add: true,
+            select_drag_base: Vec::new(),
             forward_batch: None,
             msg_preview_modal: None,
             playing_voice_url: None,
@@ -615,6 +635,11 @@ impl AppStore {
             global_msg_search_limit: 20,
             media_cache_rev: 0,
             keyring_warning: None,
+            screenshot_capturing: false,
+            screenshot_session: None,
+            screenshot_seq: 0,
+            ocr_download: None,
+            ocr_model_rev: 0,
         }
     }
 
@@ -1207,6 +1232,10 @@ impl AppStore {
         self.storage_modal_open = false;
         self.select_mode = false;
         self.selected_msgs.clear();
+        self.select_anchor = None;
+        self.select_drag_active = false;
+        self.select_drag_mode_add = true;
+        self.select_drag_base.clear();
         self.forward_for = None;
         self.forward_batch = None;
         self.forward_media = None;
@@ -1418,7 +1447,6 @@ impl AppStore {
         let ids: Vec<String> = self
             .notifications
             .iter()
-            .filter(|n| n.kind != "unread")
             .map(|n| n.id.clone())
             .collect();
         self.extend_notif_read_ids(ids);
