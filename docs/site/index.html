@@ -174,8 +174,97 @@
           </div>
         </div>
 
-        <!-- Hero Live GPUI App Mockup (Exact 4-pane ZaNeik Layout, Adapts to 9 Themes & 7 Accents) -->
+        <!-- Hero Live GPUI App Mockup (Left Interactive Theme Dock + Right 4-pane ZaNeik Layout) -->
         <div class="hero-stage reveal">
+          <!-- Live ZaNeik Theme & Accent Playground (Mirrors src/ui/theme.rs) -->
+          <div class="theme-dock" aria-label="Thử trực tiếp bảng màu từ ứng dụng ZaNeik">
+            <div class="theme-dock-head">
+              <span class="pill-accent theme-dock-badge">
+                <span class="live-dot" aria-hidden="true"></span>
+                <span>Tương tác trực tiếp</span>
+              </span>
+              <strong class="theme-dock-heading">Tuỳ biến giao diện</strong>
+              <p class="theme-dock-sub">Thử đổi bảng màu ngay trên cửa sổ mẫu</p>
+            </div>
+
+            <div class="theme-dock-sec">
+              <div class="theme-dock-sec-head">
+                <span class="theme-dock-kicker">Màu chủ đạo</span>
+                <span class="theme-dock-count mono">7</span>
+              </div>
+              <div class="accent-dots" id="accentDots" role="radiogroup" aria-label="Chọn màu chủ đạo">
+                <button type="button" class="accent-dot is-active" data-accent-hex="#0b7cff" style="--dot:#0b7cff"
+                  aria-label="Xanh Zalo" title="Xanh Zalo"></button>
+                <button type="button" class="accent-dot" data-accent-hex="#10b981" style="--dot:#10b981"
+                  aria-label="Ngọc lục bảo" title="Ngọc lục bảo"></button>
+                <button type="button" class="accent-dot" data-accent-hex="#8b5cf6" style="--dot:#8b5cf6"
+                  aria-label="Tím oải hương" title="Tím oải hương"></button>
+                <button type="button" class="accent-dot" data-accent-hex="#f97316" style="--dot:#f97316"
+                  aria-label="Cam năng động" title="Cam năng động"></button>
+                <button type="button" class="accent-dot" data-accent-hex="#e11d48" style="--dot:#e11d48"
+                  aria-label="Đỏ hồng" title="Đỏ hồng"></button>
+                <button type="button" class="accent-dot" data-accent-hex="#06b6d4" style="--dot:#06b6d4"
+                  aria-label="Xanh ngọc" title="Xanh ngọc"></button>
+                <button type="button" class="accent-dot" data-accent-hex="#eab308" style="--dot:#eab308"
+                  aria-label="Vàng nắng" title="Vàng nắng"></button>
+              </div>
+            </div>
+
+            <div class="theme-dock-sec theme-dock-sec-themes">
+              <div class="theme-dock-sec-head">
+                <span class="theme-dock-kicker">Signature Themes</span>
+                <span class="theme-dock-count mono">9</span>
+              </div>
+              <div class="theme-chips" id="themeChips" role="radiogroup" aria-label="Chọn giao diện">
+                <button type="button" class="theme-chip is-active" data-theme-id="obsidian"
+                  data-theme-name="Obsidian Dark" role="radio" aria-checked="true">
+                  <span class="swatch" style="--sw-bg:#070a10;--sw-fg:#0b7cff"></span>
+                  <span class="theme-chip-name">Obsidian Dark</span>
+                </button>
+                <button type="button" class="theme-chip" data-theme-id="light" data-theme-name="Light" role="radio"
+                  aria-checked="false">
+                  <span class="swatch" style="--sw-bg:#f2f6fc;--sw-fg:#0068ff"></span>
+                  <span class="theme-chip-name">Light</span>
+                </button>
+                <button type="button" class="theme-chip" data-theme-id="ocean" data-theme-name="ZaNeik Ocean" role="radio"
+                  aria-checked="false">
+                  <span class="swatch" style="--sw-bg:#061120;--sw-fg:#0ea5e9"></span>
+                  <span class="theme-chip-name">ZaNeik Ocean</span>
+                </button>
+                <button type="button" class="theme-chip" data-theme-id="oled" data-theme-name="Obsidian OLED" role="radio"
+                  aria-checked="false">
+                  <span class="swatch" style="--sw-bg:#000000;--sw-fg:#38bdf8"></span>
+                  <span class="theme-chip-name">Obsidian OLED</span>
+                </button>
+                <button type="button" class="theme-chip" data-theme-id="catppuccin" data-theme-name="Catppuccin Mocha"
+                  role="radio" aria-checked="false">
+                  <span class="swatch" style="--sw-bg:#181825;--sw-fg:#89b4fa"></span>
+                  <span class="theme-chip-name">Catppuccin</span>
+                </button>
+                <button type="button" class="theme-chip" data-theme-id="nord" data-theme-name="Nordic Frost" role="radio"
+                  aria-checked="false">
+                  <span class="swatch" style="--sw-bg:#242933;--sw-fg:#88c0d0"></span>
+                  <span class="theme-chip-name">Nordic Frost</span>
+                </button>
+                <button type="button" class="theme-chip" data-theme-id="emerald" data-theme-name="Emerald Forest"
+                  role="radio" aria-checked="false">
+                  <span class="swatch" style="--sw-bg:#041411;--sw-fg:#10b981"></span>
+                  <span class="theme-chip-name">Emerald</span>
+                </button>
+                <button type="button" class="theme-chip" data-theme-id="amethyst" data-theme-name="Midnight Amethyst"
+                  role="radio" aria-checked="false">
+                  <span class="swatch" style="--sw-bg:#0f091a;--sw-fg:#a855f7"></span>
+                  <span class="theme-chip-name">Amethyst</span>
+                </button>
+                <button type="button" class="theme-chip" data-theme-id="sakura" data-theme-name="Sakura Sương"
+                  role="radio" aria-checked="false">
+                  <span class="swatch" style="--sw-bg:#f7f0f5;--sw-fg:#db2777"></span>
+                  <span class="theme-chip-name">Sakura</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
           <div class="window-frame zaneik-desktop-window">
             <!-- Native ZaNeik Titlebar -->
             <div class="zk-titlebar">
@@ -565,77 +654,6 @@
                   <span class="zk-create-pill">+ Tạo</span>
                 </div>
               </aside>
-            </div>
-          </div>
-
-          <!-- Live ZaNeik Theme & Accent Playground (Mirrors src/ui/theme.rs) -->
-          <div class="theme-dock" aria-label="Thử trực tiếp bảng màu từ ứng dụng ZaNeik">
-            <div class="theme-dock-head">
-              <div class="theme-dock-title">
-                <span class="pill-accent theme-dock-badge">
-                  <span class="live-dot" aria-hidden="true"></span>
-                  <span>Tương tác trực tiếp</span>
-                </span>
-                <span class="theme-dock-label">Bấm chọn để đổi 9 Signature Themes &amp; màu chủ đạo ngay trên cửa sổ
-                  ZaNeik:</span>
-              </div>
-              <div class="theme-dock-group">
-                <span class="theme-dock-label">Màu chủ đạo:</span>
-                <div class="accent-dots" id="accentDots" role="radiogroup" aria-label="Chọn màu chủ đạo">
-                  <button type="button" class="accent-dot is-active" data-accent-hex="#0b7cff" style="--dot:#0b7cff"
-                    aria-label="Xanh Zalo" title="Xanh Zalo"></button>
-                  <button type="button" class="accent-dot" data-accent-hex="#10b981" style="--dot:#10b981"
-                    aria-label="Ngọc lục bảo" title="Ngọc lục bảo"></button>
-                  <button type="button" class="accent-dot" data-accent-hex="#8b5cf6" style="--dot:#8b5cf6"
-                    aria-label="Tím oải hương" title="Tím oải hương"></button>
-                  <button type="button" class="accent-dot" data-accent-hex="#f97316" style="--dot:#f97316"
-                    aria-label="Cam năng động" title="Cam năng động"></button>
-                  <button type="button" class="accent-dot" data-accent-hex="#e11d48" style="--dot:#e11d48"
-                    aria-label="Đỏ hồng" title="Đỏ hồng"></button>
-                  <button type="button" class="accent-dot" data-accent-hex="#06b6d4" style="--dot:#06b6d4"
-                    aria-label="Xanh ngọc" title="Xanh ngọc"></button>
-                  <button type="button" class="accent-dot" data-accent-hex="#eab308" style="--dot:#eab308"
-                    aria-label="Vàng nắng" title="Vàng nắng"></button>
-                </div>
-              </div>
-            </div>
-            <div class="theme-chips" id="themeChips" role="radiogroup" aria-label="Chọn giao diện">
-              <button type="button" class="theme-chip is-active" data-theme-id="obsidian"
-                data-theme-name="Obsidian Dark" role="radio" aria-checked="true">
-                <span class="swatch" style="--sw-bg:#070a10;--sw-fg:#0b7cff"></span>Obsidian Dark
-              </button>
-              <button type="button" class="theme-chip" data-theme-id="light" data-theme-name="Light" role="radio"
-                aria-checked="false">
-                <span class="swatch" style="--sw-bg:#f2f6fc;--sw-fg:#0068ff"></span>Light
-              </button>
-              <button type="button" class="theme-chip" data-theme-id="ocean" data-theme-name="ZaNeik Ocean" role="radio"
-                aria-checked="false">
-                <span class="swatch" style="--sw-bg:#061120;--sw-fg:#0ea5e9"></span>ZaNeik Ocean
-              </button>
-              <button type="button" class="theme-chip" data-theme-id="oled" data-theme-name="Obsidian OLED" role="radio"
-                aria-checked="false">
-                <span class="swatch" style="--sw-bg:#000000;--sw-fg:#38bdf8"></span>Obsidian OLED
-              </button>
-              <button type="button" class="theme-chip" data-theme-id="catppuccin" data-theme-name="Catppuccin Mocha"
-                role="radio" aria-checked="false">
-                <span class="swatch" style="--sw-bg:#181825;--sw-fg:#89b4fa"></span>Catppuccin
-              </button>
-              <button type="button" class="theme-chip" data-theme-id="nord" data-theme-name="Nordic Frost" role="radio"
-                aria-checked="false">
-                <span class="swatch" style="--sw-bg:#242933;--sw-fg:#88c0d0"></span>Nordic Frost
-              </button>
-              <button type="button" class="theme-chip" data-theme-id="emerald" data-theme-name="Emerald Forest"
-                role="radio" aria-checked="false">
-                <span class="swatch" style="--sw-bg:#041411;--sw-fg:#10b981"></span>Emerald
-              </button>
-              <button type="button" class="theme-chip" data-theme-id="amethyst" data-theme-name="Midnight Amethyst"
-                role="radio" aria-checked="false">
-                <span class="swatch" style="--sw-bg:#0f091a;--sw-fg:#a855f7"></span>Amethyst
-              </button>
-              <button type="button" class="theme-chip" data-theme-id="sakura" data-theme-name="Sakura Sương"
-                role="radio" aria-checked="false">
-                <span class="swatch" style="--sw-bg:#f7f0f5;--sw-fg:#db2777"></span>Sakura
-              </button>
             </div>
           </div>
         </div>
