@@ -729,9 +729,9 @@ html[data-theme="sakura"] .status-warn {
 
 .gpui-app-mock {
   display: grid;
-  grid-template-columns: 52px 256px minmax(0, 1fr) 226px;
+  grid-template-columns: 312px minmax(0, 1fr) 226px;
   gap: 8px;
-  padding: 8px 8px 8px 0;
+  padding: 8px;
   min-height: 520px;
   background: var(--bg);
   text-align: left;
@@ -745,22 +745,33 @@ html[data-theme="sakura"] .status-warn {
   overflow: hidden;
 }
 
+/* Unified Rail + Sidebar Card */
+.zk-left-shell {
+  display: grid;
+  grid-template-columns: 56px minmax(0, 1fr);
+  min-width: 0;
+}
+
 .mock-rail {
-  padding: 6px 0 4px 8px;
+  padding: 12px 0 10px;
+  background: var(--bg);
+  border-right: 1px solid var(--border);
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 10px;
+  transition: background-color 0.25s var(--ease), border-color 0.25s var(--ease);
 }
 
 .rail-btn {
-  width: 38px;
-  height: 38px;
-  border-radius: 11px;
+  width: 40px;
+  height: 40px;
+  border-radius: 12px;
   display: grid;
   place-items: center;
   color: var(--muted);
   border: 1px solid transparent;
+  transition: background-color 0.22s var(--ease), color 0.22s var(--ease), border-color 0.22s var(--ease);
 }
 
 .rail-btn.is-active {
@@ -773,6 +784,41 @@ html[data-theme="sakura"] .status-warn {
   background: var(--surface);
   border-color: var(--border);
   color: var(--text2);
+}
+
+/* Light & Sakura Themes: Official Solid Accent Rail with White Icons */
+html[data-theme="light"] .mock-rail,
+html[data-theme="sakura"] .mock-rail {
+  background: var(--accent);
+  border-right-color: transparent;
+}
+
+html[data-theme="light"] .mock-rail .rail-user-av,
+html[data-theme="sakura"] .mock-rail .rail-user-av {
+  background: rgba(255, 255, 255, 0.22);
+  border: 2px solid rgba(255, 255, 255, 0.55);
+  color: var(--accent-ink);
+}
+
+html[data-theme="light"] .mock-rail .rail-btn,
+html[data-theme="sakura"] .mock-rail .rail-btn {
+  color: var(--accent-ink);
+  opacity: 0.92;
+}
+
+html[data-theme="light"] .mock-rail .rail-btn.is-active,
+html[data-theme="sakura"] .mock-rail .rail-btn.is-active,
+html[data-theme="light"] .mock-rail .rail-btn-settings,
+html[data-theme="sakura"] .mock-rail .rail-btn-settings {
+  opacity: 1;
+  background: rgba(255, 255, 255, 0.22);
+  border-color: rgba(255, 255, 255, 0.32);
+  color: var(--accent-ink);
+}
+
+html[data-theme="light"] .zk-left-shell .mock-sidebar,
+html[data-theme="sakura"] .zk-left-shell .mock-sidebar {
+  background: var(--surface);
 }
 
 .rail-spacer {
@@ -5803,7 +5849,7 @@ html[data-theme="sakura"] .ocr-result-pill {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .gpui-app-mock {
-    grid-template-columns: 50px 210px minmax(0, 1fr);
+    grid-template-columns: 276px minmax(0, 1fr);
   }
   .mock-info {
     display: none;
@@ -5829,8 +5875,7 @@ html[data-theme="sakura"] .ocr-result-pill {
     grid-template-columns: 1fr;
     padding: 8px;
   }
-  .mock-rail,
-  .mock-sidebar,
+  .zk-left-shell,
   .zk-composer-hint {
     display: none;
   }

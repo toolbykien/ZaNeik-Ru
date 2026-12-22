@@ -27,7 +27,7 @@ Không Electron · Không WebView · Nhẹ RAM · Một tệp thực thi gốc c
 ## Tính năng nổi bật
 
 ### Hiệu năng & Giao diện gốc (Native GPU)
-- **Tiết kiệm tài nguyên vượt trội:** Tiêu thụ chỉ khoảng **150-270 MB RAM** ngay cả với kho lịch sử và media lớn (nhẹ hơn ~8× so với mức 1.5–1.8 GB của app gốc hoặc wrapper Electron).
+- **Tiết kiệm tài nguyên vượt trội:** Tiêu thụ chỉ khoảng **120-230 MB RAM** ngay cả với kho lịch sử và media lớn (nhẹ hơn ~8× so với mức 1.5–1.8 GB của app gốc hoặc wrapper Electron).
 - **Dựng hình GPU mượt mà:** Hỗ trợ đầy đủ chế độ giao diện **Sáng**, **Tối** và **Theo hệ thống**, tối ưu bộ đệm ảnh/GPU texture và tự thu gọn RAM khi ẩn xuống khay hệ thống.
 - **Tích hợp hệ điều hành sâu:** Khay hệ thống (System Tray) kèm badge số tin chưa đọc rõ nét, thông báo desktop native, khởi động cùng hệ thống và ghi nhớ vị trí/kích thước cửa sổ.
 
