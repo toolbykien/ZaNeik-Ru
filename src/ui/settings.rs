@@ -4706,19 +4706,22 @@ impl SettingsModalView {
                 div()
                     .relative()
                     .w_full()
-                    .max_h(px(208.0))
+                    .h(px(208.0))
                     .rounded(px(10.0))
                     .bg(pal.bg2)
                     .border_1()
                     .border_color(pal.border)
                     .overflow_hidden()
+                    .occlude()
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
                     .flex()
                     .flex_col()
                     .child(
                         div()
                             .id(scroll_id)
                             .w_full()
-                            .max_h(px(208.0))
+                            .flex_1()
+                            .min_h_0()
                             .overflow_y_scroll()
                             .track_scroll(scroll_handle)
                             .p(px(5.0))
@@ -5362,12 +5365,30 @@ impl SettingsModalView {
          -> AnyElement {
             let on_toggle_open = cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
-                this.sound_picker_open = if this.sound_picker_open == Some(sub_idx) {
-                    None
-                } else {
-                    Some(sub_idx)
-                };
+                let opening = this.sound_picker_open != Some(sub_idx);
+                this.sound_picker_open = if opening { Some(sub_idx) } else { None };
                 cx.notify();
+                if opening {
+                    cx.spawn(async move |weak, cx| {
+                        // Đợi 1 khung hình để layout cập nhật chiều cao sau khi mở khung danh sách.
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(24))
+                            .await;
+                        let _ = weak.update(cx, |view, cx| {
+                            if view.sound_picker_open == Some(sub_idx) {
+                                let max_y = f32::from(view.body_scroll.max_offset().y).max(0.0);
+                                if max_y > 0.0 {
+                                    view.body_scroll.set_offset(gpui::point(
+                                        gpui::Pixels::from(0.0),
+                                        gpui::Pixels::from(-max_y),
+                                    ));
+                                    cx.notify();
+                                }
+                            }
+                        });
+                    })
+                    .detach();
+                }
             });
             let on_quick_play = cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
