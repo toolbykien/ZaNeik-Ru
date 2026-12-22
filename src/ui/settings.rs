@@ -1121,6 +1121,8 @@ pub struct SettingsModalView {
     recording_hotkey: Option<HotkeyAction>,
     /// Tổ hợp vừa ghi bị trùng với một hành động khác, chờ người dùng xác nhận ghi đè/huỷ.
     hotkey_conflict: Option<(HotkeyAction, String, &'static str)>,
+    /// Trạng thái khả dụng từng phím tắt kiểu ShareX (thăm dò nhẹ 1 lần ở nền).
+    hotkey_statuses: std::collections::HashMap<String, crate::system::global_hotkey::HotkeyStatus>,
     /// Mốc thời gian bắt đầu animation mở modal (180ms ease-out-quint).
     open_anim_start: Option<Instant>,
     /// Mốc thời gian bắt đầu animation đổi tab (140ms; 0ms khi đổi bằng bàn phím).
@@ -1278,6 +1280,7 @@ impl SettingsModalView {
             release_notes_scroll: ScrollHandle::new(),
             recording_hotkey: None,
             hotkey_conflict: None,
+            hotkey_statuses: std::collections::HashMap::new(),
             open_anim_start: None,
             tab_anim_start: None,
             tab_changed_by_keyboard: false,
@@ -1517,6 +1520,9 @@ impl SettingsModalView {
         }
         if tab == SettingsTab::DataStorage {
             self.storage_view.update(cx, |v, cx| v.ensure_loaded(cx));
+        }
+        if matches!(tab, SettingsTab::CaptureOcr | SettingsTab::Hotkeys) {
+            self.refresh_hotkey_statuses(0, cx);
         }
         cx.notify();
     }
@@ -7589,6 +7595,9 @@ impl Render for SettingsModalView {
             }
             if self.tab == SettingsTab::DataStorage {
                 self.storage_view.update(cx, |v, cx| v.ensure_loaded(cx));
+            }
+            if matches!(self.tab, SettingsTab::CaptureOcr | SettingsTab::Hotkeys) {
+                self.refresh_hotkey_statuses(0, cx);
             }
         }
         if self.last_lang != lang {

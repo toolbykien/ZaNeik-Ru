@@ -317,6 +317,61 @@ struct ScreenshotWinSlot {
     session_id: u64,
 }
 
+/// Tìm đúng màn hình GPUI khớp với ảnh đã chụp (origin/kích thước) để mở trình chỉnh sửa phủ 1:1
+/// ngay trên chính màn hình đang hoạt động thay vì luôn nhảy về màn hình chính.
+fn resolve_screenshot_display(
+    screen: &system::screenshot::CapturedScreen,
+    cx: &App,
+) -> (Option<gpui::DisplayId>, Bounds<gpui::Pixels>) {
+    let displays = cx.displays();
+    let scale = if screen.scale_factor.is_finite() && screen.scale_factor > 0.0 {
+        screen.scale_factor
+    } else {
+        1.0
+    };
+    let phys_cx = (screen.origin_x as f32) + (screen.width as f32) * 0.5;
+    let phys_cy = (screen.origin_y as f32) + (screen.height as f32) * 0.5;
+    let log_cx = phys_cx / scale;
+    let log_cy = phys_cy / scale;
+
+    let contains = |b: Bounds<gpui::Pixels>, px_x: f32, px_y: f32| -> bool {
+        let left = f32::from(b.origin.x);
+        let top = f32::from(b.origin.y);
+        let right = left + f32::from(b.size.width);
+        let bottom = top + f32::from(b.size.height);
+        px_x >= left && px_x < right && px_y >= top && px_y < bottom
+    };
+
+    if let Some(d) = displays
+        .iter()
+        .find(|d| contains(d.bounds(), log_cx, log_cy) || contains(d.bounds(), phys_cx, phys_cy))
+    {
+        return (Some(d.id()), d.bounds());
+    }
+    if let Some(d) = displays.iter().min_by(|a, b| {
+        let dist = |d: &std::rc::Rc<dyn gpui::PlatformDisplay>| {
+            let bd = d.bounds();
+            let dcx = f32::from(bd.origin.x) + f32::from(bd.size.width) * 0.5;
+            let dcy = f32::from(bd.origin.y) + f32::from(bd.size.height) * 0.5;
+            let d1 = (dcx - log_cx).powi(2) + (dcy - log_cy).powi(2);
+            let d2 = (dcx - phys_cx).powi(2) + (dcy - phys_cy).powi(2);
+            d1.min(d2)
+        };
+        dist(a)
+            .partial_cmp(&dist(b))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    }) {
+        return (Some(d.id()), d.bounds());
+    }
+    let fallback_bounds = cx
+        .primary_display()
+        .map(|d| d.bounds())
+        .unwrap_or_else(|| {
+            Bounds::centered(None, ui::zoom::unscaled_window_size(1280.0, 720.0), cx)
+        });
+    (cx.primary_display().map(|d| d.id()), fallback_bounds)
+}
+
 /// Đồng bộ cửa sổ editor chụp màn hình toàn màn hình theo `store.screenshot_session`:
 /// mở cửa sổ `zaneik-screenshot` chứa `ScreenshotEditorView` khi có phiên,
 /// đóng cửa sổ khi phiên kết thúc. Đóng cửa sổ (nút X/hệ thống) luôn gọi
@@ -336,14 +391,11 @@ fn sync_screenshot_window(
             }
             slot.borrow_mut().opening = true;
             slot.borrow_mut().session_id = session.session_id;
-            let display_bounds = cx
-                .primary_display()
-                .map(|d| d.bounds())
-                .unwrap_or_else(|| {
-                    Bounds::centered(None, ui::zoom::unscaled_window_size(1280.0, 720.0), cx)
-                });
+            let (target_display_id, display_bounds) =
+                resolve_screenshot_display(&session.screen, cx);
             let opts = WindowOptions {
                 window_bounds: Some(WindowBounds::Fullscreen(display_bounds)),
+                display_id: target_display_id,
                 titlebar: None,
                 window_decorations: Some(WindowDecorations::Client),
                 focus: true,
@@ -1008,13 +1060,37 @@ fn main() {
                     {
                         return;
                     }
-                    let scale_hint = match *main_win_sub.borrow() {
+                    let (scale_hint, monitor_hint) = match *main_win_sub.borrow() {
                         Some(h) => h
-                            .update(cx, |_, window, _| window.scale_factor())
-                            .ok()
-                            .filter(|s| s.is_finite() && *s > 0.0)
-                            .unwrap_or(1.0),
-                        None => 1.0,
+                            .update(cx, |_, window, cx| {
+                                let sc = window.scale_factor();
+                                let sc = if sc.is_finite() && sc > 0.0 { sc } else { 1.0 };
+                                let hint = window.display(cx).map(|d| {
+                                    let b = d.bounds();
+                                    system::screenshot::CaptureMonitorHint {
+                                        x: f32::from(b.origin.x).round() as i32,
+                                        y: f32::from(b.origin.y).round() as i32,
+                                        width: f32::from(b.size.width).round().max(0.0) as u32,
+                                        height: f32::from(b.size.height).round().max(0.0) as u32,
+                                        scale_factor: sc,
+                                    }
+                                });
+                                (sc, hint)
+                            })
+                            .unwrap_or((1.0, None)),
+                        None => (
+                            1.0,
+                            cx.primary_display().map(|d| {
+                                let b = d.bounds();
+                                system::screenshot::CaptureMonitorHint {
+                                    x: f32::from(b.origin.x).round() as i32,
+                                    y: f32::from(b.origin.y).round() as i32,
+                                    width: f32::from(b.size.width).round().max(0.0) as u32,
+                                    height: f32::from(b.size.height).round().max(0.0) as u32,
+                                    scale_factor: 1.0,
+                                }
+                            }),
+                        ),
                     };
                     // Khi ZaNeik đang chạy ẩn dưới khay hệ thống (không mở cửa sổ chính),
                     // coi như không có cuộc trò chuyện nào đang mở.
@@ -1046,8 +1122,11 @@ fn main() {
                                 .timer(std::time::Duration::from_millis(240))
                                 .await;
                         }
-                        let result =
-                            app::spawn_bg(system::screenshot::capture_screen(scale_hint)).await;
+                        let result = app::spawn_bg(system::screenshot::capture_screen(
+                            scale_hint,
+                            monitor_hint,
+                        ))
+                        .await;
                         match result {
                             Ok(Ok(captured)) => {
                                 // Dựng preview GPU ở nền (spawn_blocking): ảnh

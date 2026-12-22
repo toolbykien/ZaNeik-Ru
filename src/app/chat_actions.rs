@@ -909,16 +909,23 @@ pub async fn load_threads_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
                     return None;
                 }
                 store.update(cx, |s, _| s.filter_deleted_previews(&mut list));
-                let (active, prev_by_id, active_max_msg_ts, manual_unread_ids) = {
-                    let s = store.read(cx);
-                    let prev_map: HashMap<String, api::Thread> = s
-                        .threads
-                        .iter()
-                        .map(|t| (t.id.clone(), t.clone()))
-                        .collect();
-                    let max_ts = s.messages.iter().map(|m| m.ts).max().unwrap_or(0);
-                    (s.active.clone(), prev_map, max_ts, s.manual_unread_ids.clone())
-                };
+                let (active, prev_by_id, active_max_msg_ts, manual_unread_ids, pending_rollbacks) =
+                    store.update(cx, |s, _| {
+                        let prev_map: HashMap<String, api::Thread> = s
+                            .threads
+                            .iter()
+                            .map(|t| (t.id.clone(), t.clone()))
+                            .collect();
+                        let max_ts = s.messages.iter().map(|m| m.ts).max().unwrap_or(0);
+                        let rollbacks = std::mem::take(&mut s.pending_preview_rollback_tids);
+                        (
+                            s.active.clone(),
+                            prev_map,
+                            max_ts,
+                            s.manual_unread_ids.clone(),
+                            rollbacks,
+                        )
+                    });
 
                 fn strip_me(s: &str) -> &str {
                     let t = s.trim();
@@ -966,7 +973,10 @@ pub async fn load_threads_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
 
                         // Bảo vệ đơn điệu: nếu WS live vừa đẩy tin mới hơn bản chụp HTTP (`prev.last_ts > t.last_ts`),
                         // tuyệt đối không ghi đè lùi `last_ts`, `last`, `last_mine`, `last_sender`, `last_reaction` và `unread`!
-                        if prev.last_ts > t.last_ts {
+                        // Ngoại lệ: nếu hội thoại vừa bị xoá tin nhắn (`pending_rollbacks`), phải cho phép lùi
+                        // `last_ts` + `last` về tin nhắn gần nhất trước đó và sắp xếp lại danh sách hội thoại.
+                        let allow_rollback = pending_rollbacks.contains(&t.id);
+                        if prev.last_ts > t.last_ts && !allow_rollback {
                             t.last_ts = prev.last_ts;
                             t.last = prev.last.clone();
                             t.last_mine = prev.last_mine;
@@ -1014,6 +1024,9 @@ pub async fn load_threads_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
                             }
                             if t.last_ts > prev.last_ts {
                                 api::invalidate_thread_msg_cache(&t.id);
+                            }
+                            if allow_rollback && t.last_ts != prev.last_ts {
+                                monotonic_bumped = true;
                             }
                         }
                     } else if active.as_deref() == Some(t.id.as_str())
@@ -1071,10 +1084,21 @@ pub async fn load_threads_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
                     }
                 }
                 let labels = api::cached_labels().labels;
-                store.update(cx, |s, cx| {
+                let (my_uid_for_mentions, unread_for_mentions) = store.update(cx, |s, cx| {
+                    let unread_ids_now: HashSet<&str> = list
+                        .iter()
+                        .filter(|t| t.unread > 0)
+                        .map(|t| t.id.as_str())
+                        .collect();
+                    let mentions_pruned = {
+                        let before = s.unread_mentions.len();
+                        s.unread_mentions.retain(|tid| unread_ids_now.contains(tid.as_str()));
+                        s.unread_mentions.len() != before
+                    };
                     let changed = s.threads != list
                         || s.conv_labels != labels
-                        || should_clear_active;
+                        || should_clear_active
+                        || mentions_pruned;
                     s.loading_threads = false;
                     if changed {
                         s.conv_labels = labels;
@@ -1085,7 +1109,66 @@ pub async fn load_threads_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
                         s.sync_unread_badge();
                         cx.notify();
                     }
+                    let my_uid = if !s.me.uid.is_empty() {
+                        s.me.uid.clone()
+                    } else {
+                        s.my_uid.clone()
+                    };
+                    let active_id = s.active.as_deref();
+                    let candidates: Vec<(String, i64, bool)> = s
+                        .threads
+                        .iter()
+                        .filter(|t| {
+                            t.unread > 0
+                                && active_id != Some(t.id.as_str())
+                                && !s.unread_mentions.contains(&t.id)
+                        })
+                        .map(|t| (t.id.clone(), t.unread, t.group))
+                        .collect();
+                    (my_uid, candidates)
                 });
+                if !my_uid_for_mentions.trim().is_empty() && !unread_for_mentions.is_empty() {
+                    let st_m = store.clone();
+                    cx.spawn(async move |cx: &mut AsyncApp| {
+                        let found = spawn_bg(async move {
+                            tokio::task::spawn_blocking(move || {
+                                api::unread_mention_thread_ids(
+                                    &my_uid_for_mentions,
+                                    &unread_for_mentions,
+                                )
+                            })
+                            .await
+                            .unwrap_or_default()
+                        })
+                        .await
+                        .unwrap_or_default();
+                        if !found.is_empty() {
+                            st_m.update(cx, |s, cx| {
+                                if !s.logged_in || s.session_gen != sess_gen {
+                                    return;
+                                }
+                                let active_id = s.active.as_deref();
+                                let mut added = false;
+                                for tid in found {
+                                    let still_unread = s
+                                        .threads
+                                        .iter()
+                                        .any(|t| t.id == tid && t.unread > 0);
+                                    if still_unread
+                                        && active_id != Some(tid.as_str())
+                                        && s.unread_mentions.insert(tid)
+                                    {
+                                        added = true;
+                                    }
+                                }
+                                if added {
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    })
+                    .detach();
+                }
                 api::prewarm_top_threads(prewarm_ids);
                 load_notifications_now(store.clone(), cx);
                 refresh_hidden_msgs_now(store.clone(), cx);
@@ -1516,6 +1599,65 @@ fn refresh_thread_receipts_bg(
 /// Loại các tin vừa xoá thành công khỏi RAM trước khi reload từ DB (#150): nếu người dùng đã
 /// cuộn lên nạp trang cũ, `merge_loaded_messages` sẽ giữ lại các trang đó — tin vừa xoá thuộc
 /// trang cũ phải được gỡ khỏi RAM tại đây, nếu không sẽ "sống lại" sau reload dù DB đã trashed.
+/// Sau khi xoá tin nhắn trong hội thoại `tid` đang mở (khi `!s.has_newer`),
+/// lùi ngay `last`, `last_ts`, `last_mine`, `last_sender`, `last_reaction` của hội thoại đó
+/// về tin nhắn hợp lệ gần nhất trước đó (hoặc rỗng / `ts = 0` nếu không còn tin nào)
+/// và sắp xếp lại danh sách hội thoại theo thời gian mới.
+pub(crate) fn rollback_thread_preview_after_delete_in_store(s: &mut AppStore, tid: &str) -> bool {
+    s.pending_preview_rollback_tids.insert(tid.to_string());
+    if s.has_newer || s.active.as_deref() != Some(tid) {
+        return false;
+    }
+    let latest = s
+        .messages
+        .iter()
+        .rev()
+        .find(|m| !m.hidden && m.kind != "chat.delete")
+        .cloned();
+    let mut changed = false;
+    for t in s.threads.iter_mut() {
+        if t.id != tid {
+            continue;
+        }
+        match &latest {
+            Some(prev) => {
+                let preview = api::preview_text(prev);
+                let sender = if prev.mine {
+                    String::new()
+                } else {
+                    prev.sender.clone()
+                };
+                if t.last_ts != prev.ts
+                    || t.last != preview
+                    || t.last_mine != prev.mine
+                    || t.last_sender != sender
+                {
+                    t.last_ts = prev.ts;
+                    t.last = preview;
+                    t.last_mine = prev.mine;
+                    t.last_sender = sender;
+                    t.last_reaction = None;
+                    changed = true;
+                }
+            }
+            None => {
+                if t.last_ts != 0 || !t.last.is_empty() {
+                    t.last_ts = 0;
+                    t.last.clear();
+                    t.last_mine = false;
+                    t.last_sender.clear();
+                    t.last_reaction = None;
+                    changed = true;
+                }
+            }
+        }
+    }
+    if changed {
+        api::sort_threads(&mut s.threads);
+    }
+    changed
+}
+
 fn remove_deleted_from_store(
     s: &mut AppStore,
     gone_ids: &HashSet<String>,
@@ -1535,6 +1677,10 @@ fn remove_deleted_from_store(
             if gone_ids.contains(&cur.msg_id) || gone_cli_ids.contains(&cur.cli_id) {
                 s.lightbox = None;
             }
+        }
+        s.bump_messages_rev();
+        if let Some(tid) = s.active.clone() {
+            rollback_thread_preview_after_delete_in_store(s, &tid);
         }
     }
 }
@@ -2537,16 +2683,318 @@ pub fn typing_ping(store: Entity<AppStore>, cx: &mut App) {
     });
 }
 
+/// Tự động phát hiện URL mới khi gõ/dán trong ô soạn tin và tải xem trước ở nền.
+/// Thẻ xem trước (`composer_link_preview`) tách biệt hoàn toàn với văn bản thô:
+/// nếu người dùng xoá text URL sau đó, thẻ xem trước vẫn được giữ nguyên cho tới khi bấm `✕` hoặc gửi.
+pub fn detect_composer_link_preview(store: Entity<AppStore>, text: &str, cx: &mut App) {
+    let found_url = crate::ui::rich::extract_first_url(text);
+    let Some(url) = found_url else {
+        if text.trim().is_empty() {
+            store.update(cx, |s, _| {
+                s.dismissed_link_preview_url = None;
+            });
+        }
+        return;
+    };
+
+    let should_fetch = store.update(cx, |s, cx| {
+        if s.dismissed_link_preview_url.as_deref() == Some(url.as_str()) {
+            return false;
+        }
+        if s.composer_link_preview
+            .as_ref()
+            .is_some_and(|p| p.url == url)
+        {
+            return false;
+        }
+        let host = url
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .to_string();
+        s.dismissed_link_preview_url = None;
+        s.composer_link_preview = Some(crate::app::types::ComposerLinkPreview {
+            url: url.clone(),
+            title: String::new(),
+            desc: String::new(),
+            thumb: String::new(),
+            thumb_w: 0,
+            thumb_h: 0,
+            host,
+            loading: true,
+        });
+        s.sync_active_draft(now_ms());
+        cx.notify();
+        true
+    });
+
+    if !should_fetch {
+        return;
+    }
+
+    let url_bg = url.clone();
+    let url_key = url;
+    let weak = store.downgrade();
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let parsed = spawn_bg(async move { api::parse_link_preview(&url_bg).await })
+            .await
+            .ok()
+            .and_then(|r| r.ok());
+
+        let (title, desc, thumb, thumb_w, thumb_h, host) = if let Some(v) = parsed {
+            let data = v.get("data").unwrap_or(&v);
+            let pick = |keys: &[&str]| -> String {
+                keys.iter()
+                    .find_map(|k| {
+                        data.get(k)
+                            .and_then(|x| x.as_str())
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or_default()
+            };
+            let pick_u32 = |keys: &[&str]| -> u32 {
+                keys.iter()
+                    .find_map(|k| {
+                        data.get(k).and_then(|x| {
+                            x.as_u64()
+                                .map(|n| n as u32)
+                                .or_else(|| x.as_str().and_then(|s| s.trim().parse().ok()))
+                        })
+                    })
+                    .unwrap_or(0)
+            };
+            let raw_t = pick(&["title", "name"]);
+            let raw_d = pick(&["description", "desc", "subtitle"]);
+            let img = pick(&["image", "thumb", "thumbnail", "logo", "icon"]);
+            let tw = pick_u32(&["width", "thumbWidth"]);
+            let th = pick_u32(&["height", "thumbHeight"]);
+            let h = {
+                let hh = pick(&["host", "domain"]);
+                if hh.is_empty() {
+                    url_key
+                        .trim_start_matches("https://")
+                        .trim_start_matches("http://")
+                        .split('/')
+                        .next()
+                        .unwrap_or("")
+                        .to_string()
+                } else {
+                    hh
+                }
+            };
+            let title = if raw_t.starts_with("http://") || raw_t.starts_with("https://") {
+                String::new()
+            } else {
+                raw_t
+            };
+            let desc = if raw_d.starts_with("http://") || raw_d.starts_with("https://") {
+                String::new()
+            } else {
+                raw_d
+            };
+            crate::ui::rich::seed_link_cache(
+                &url_key,
+                title.clone(),
+                desc.clone(),
+                img.clone(),
+                h.clone(),
+            );
+            (title, desc, img, tw, th, h)
+        } else {
+            let h = url_key
+                .trim_start_matches("https://")
+                .trim_start_matches("http://")
+                .split('/')
+                .next()
+                .unwrap_or("")
+                .to_string();
+            (String::new(), String::new(), String::new(), 0, 0, h)
+        };
+
+        let _ = weak.update(cx, |s, cx| {
+            if let Some(lp) = s.composer_link_preview.as_mut() {
+                if lp.url == url_key {
+                    lp.title = title;
+                    lp.desc = desc;
+                    lp.thumb = thumb;
+                    lp.thumb_w = thumb_w;
+                    lp.thumb_h = thumb_h;
+                    if !host.is_empty() {
+                        lp.host = host;
+                    }
+                    lp.loading = false;
+                    s.sync_active_draft(now_ms());
+                    cx.notify();
+                }
+            }
+        });
+    })
+    .detach();
+}
+
+/// Xoá riêng thẻ xem trước liên kết khỏi ô soạn tin mà vẫn giữ nguyên văn bản thô.
+pub fn dismiss_composer_link_preview(store: Entity<AppStore>, cx: &mut App) {
+    store.update(cx, |s, cx| {
+        if let Some(lp) = s.composer_link_preview.take() {
+            s.dismissed_link_preview_url = Some(lp.url);
+        }
+        s.sync_active_draft(now_ms());
+        cx.notify();
+    });
+}
+
+/// Gửi thẻ xem trước liên kết (kèm văn bản tuỳ chọn nếu người dùng giữ lại hoặc gõ thêm).
+pub fn send_link_preview_now(
+    store: Entity<AppStore>,
+    lp: crate::app::types::ComposerLinkPreview,
+    caption: String,
+    cx: &mut App,
+) {
+    let prepared = store.update(cx, |s, cx| {
+        if s.is_active_group_send_locked() {
+            return None;
+        }
+        let tid = s.active.clone()?;
+        let is_group = s.threads.iter().any(|t| t.id == tid && t.group);
+
+        s.draft.clear();
+        s.composer_link_preview = None;
+        s.dismissed_link_preview_url = None;
+        s.composer_fmt.clear_content();
+        s.rich_styles_json = None;
+        s.reply_to = None;
+        s.sticker_open = false;
+        s.sync_active_draft(now_ms());
+        cx.emit(AppEvent::ComposerSetDraft(String::new()));
+
+        let max_ts = s.messages.iter().map(|m| m.ts).max().unwrap_or(0);
+        let client_id = now_ms().max(max_ts.saturating_add(1));
+        let cli_str = client_id.to_string();
+
+        let clean_caption = caption.trim().to_string();
+        let att_title = if lp.title.trim().is_empty() {
+            if lp.host.is_empty() {
+                lp.url.clone()
+            } else {
+                lp.host.clone()
+            }
+        } else {
+            lp.title.clone()
+        };
+        let sidebar_preview = "[Liên kết]".to_string();
+
+        let optimistic = api::Message {
+            id: format!("pending-link-{client_id}"),
+            cli_id: cli_str.clone(),
+            sender: String::new(),
+            sender_uid: s.me.uid.clone(),
+            mine: true,
+            // Nếu người dùng đã xoá text thô trong ô soạn thảo, để trống `text` để chỉ hiển thị
+            // thẻ preview mà không chèn URL hay tiêu đề link thành nội dung tin nhắn.
+            text: clean_caption.clone(),
+            ts: client_id,
+            kind: "chat.recommended".to_string(),
+            pending: true,
+            attachment: Some(api::Attachment {
+                kind: "link".to_string(),
+                url: lp.url.clone(),
+                thumb: lp.thumb.clone(),
+                href: lp.url.clone(),
+                title: att_title.clone(),
+                detail: lp.desc.clone(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        s.messages.push(optimistic);
+        s.messages.sort_by_key(|m| m.ts);
+        s.bump_messages_rev();
+        s.scroll_seq = s.scroll_seq.saturating_add(1);
+        s.at_bottom = true;
+        cx.emit(AppEvent::ScrollChatBottom);
+        sync_thread_preview_in_store(s, &tid, &sidebar_preview, client_id);
+        cx.notify();
+
+        Some((tid, is_group, client_id, cli_str, att_title, clean_caption))
+    });
+
+    let Some((_tid, _is_group, client_id, cli_str, att_title, clean_caption)) = prepared else {
+        return;
+    };
+
+    let url_bg = lp.url.clone();
+    let title_bg = att_title;
+    let desc_bg = lp.desc.clone();
+    let thumb_bg = lp.thumb.clone();
+    let thumb_w = lp.thumb_w;
+    let thumb_h = lp.thumb_h;
+    let tid_bg = _tid.clone();
+    let weak = store.downgrade();
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let res = spawn_bg(async move {
+            api::send_link_with_id(
+                &tid_bg,
+                &url_bg,
+                &title_bg,
+                &desc_bg,
+                &thumb_bg,
+                thumb_w,
+                thumb_h,
+                &clean_caption,
+                client_id,
+            )
+            .await
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("send_link join: {e}")));
+
+        let _ = weak.update(cx, |s, cx| {
+            match res {
+                Ok(v) => {
+                    let msg_id = v
+                        .get("msgId")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if let Some(m) = s.messages.iter_mut().rev().find(|m| m.cli_id == cli_str) {
+                        if !msg_id.is_empty() {
+                            m.id = msg_id;
+                        }
+                        m.pending = false;
+                        m.failed = false;
+                    }
+                    s.bump_messages_rev();
+                }
+                Err(err) => {
+                    if let Some(m) = s.messages.iter_mut().rev().find(|m| m.cli_id == cli_str) {
+                        m.pending = false;
+                        m.failed = true;
+                    }
+                    s.bump_messages_rev();
+                    s.show_toast(err, true, cx);
+                }
+            }
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
 pub fn send_text_now(store: Entity<AppStore>, cx: &mut App) {
     if store.read(cx).is_active_group_send_locked() {
         return;
     }
-    let (pending, draft, rich_styles) = {
+    let (pending, draft, rich_styles, link_preview, dismissed_url) = {
         let s = store.read(cx);
         (
             s.pending_attachments.clone(),
             s.draft.clone(),
             s.rich_styles_json.clone(),
+            s.composer_link_preview.clone(),
+            s.dismissed_link_preview_url.clone(),
         )
     };
     if !pending.is_empty() {
@@ -2558,10 +3006,36 @@ pub fn send_text_now(store: Entity<AppStore>, cx: &mut App) {
         send_pending_with_caption(store, pending, draft.trim().to_string(), cx);
         return;
     }
+    if let Some(lp) = link_preview {
+        send_link_preview_now(store, lp, draft, cx);
+        return;
+    }
     if draft.trim().is_empty() {
         return;
     }
-    send_text_payload(store, draft, rich_styles, cx);
+    // Nếu người dùng đã chủ động bấm `✕` xoá thẻ xem trước cho URL này, đánh dấu để bong bóng
+    // gửi ra chỉ hiển thị link văn bản thô (không tự bung lại thẻ xem trước).
+    let suppress_preview = dismissed_url
+        .as_deref()
+        .is_some_and(|u| crate::ui::rich::extract_first_url(&draft).as_deref() == Some(u));
+    store.update(cx, |s, _| {
+        s.dismissed_link_preview_url = None;
+    });
+    let prev_len = store.read(cx).messages.len();
+    send_text_payload(store.clone(), draft, rich_styles, cx);
+    if suppress_preview {
+        store.update(cx, |s, cx| {
+            for m in s.messages.iter().skip(prev_len) {
+                if !m.cli_id.is_empty() {
+                    s.suppressed_link_preview_ids.insert(m.cli_id.clone());
+                }
+                if !m.id.is_empty() {
+                    s.suppressed_link_preview_ids.insert(m.id.clone());
+                }
+            }
+            cx.notify();
+        });
+    }
 }
 
 /// Phân tách danh sách đường dẫn kéo-thả thành `(tệp thường, thư mục)`, giữ nguyên thứ tự
@@ -5098,15 +5572,9 @@ fn cancel_and_remove_local_unsent_msgs(
         s.bump_messages_rev();
         if !s.has_newer {
             api::update_thread_msg_cache(tid, &s.messages);
-            if let Some(last) = s.messages.last().cloned() {
-                let preview = if !last.text.trim().is_empty() {
-                    last.text.clone()
-                } else {
-                    format!("[{}]", last.kind)
-                };
-                sync_thread_preview_in_store(s, tid, &preview, last.ts);
-            }
+            rollback_thread_preview_after_delete_in_store(s, tid);
         } else {
+            s.pending_preview_rollback_tids.insert(tid.to_string());
             api::invalidate_thread_msg_cache(tid);
         }
     }

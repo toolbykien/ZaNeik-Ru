@@ -2175,12 +2175,44 @@ pub fn message_from_row(v: &Value) -> Message {
                     let src_host = str_of(&params, "src");
                     // Với `recommened.link`: `content.title` là NỘI DUNG TIN NHẮN người dùng gõ
                     // (kèm @mention, URL, xuống dòng `\n`), còn `params.mediaTitle` là TIÊU ĐỀ thẻ link.
+                    // Nếu người dùng đã xoá text thô (chỉ gửi thẻ preview) và sync/máy chủ tự gán
+                    // `content.title` hoặc `text` trùng với `mediaTitle`/`description` (kể cả khi bị gộp
+                    // `\n\n` thành `" "` hay cắt ngắn `...`) hoặc mang nhãn giữ chỗ `[Liên kết]`, xoá sạch
+                    // `text` để không hiển thị mô tả/tiêu đề phía trên ảnh preview.
+                    let same_copy = |a: &str, b: &str| -> bool {
+                        let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+                        let na = norm(a);
+                        let nb = norm(b);
+                        if na.is_empty() || nb.is_empty() {
+                            return false;
+                        }
+                        if na == nb {
+                            return true;
+                        }
+                        let sa = na.trim_end_matches("...").trim_end_matches('…').trim();
+                        let sb = nb.trim_end_matches("...").trim_end_matches('…').trim();
+                        let mc = sa.chars().count().min(sb.chars().count());
+                        mc >= 20 && (sa.starts_with(sb) || sb.starts_with(sa))
+                    };
+                    let is_link_placeholder = |s: &str| {
+                        matches!(s.trim(), "[Liên kết]" | "[Link]")
+                    };
+                    let title_matches_card = same_copy(&user_msg_title, &media_title)
+                        || same_copy(&user_msg_title, &desc)
+                        || is_link_placeholder(&user_msg_title);
+                    let text_matches_card = same_copy(&text, &media_title)
+                        || same_copy(&text, &desc)
+                        || is_link_placeholder(&text);
                     if action.eq_ignore_ascii_case("recommened.link")
-                        && !user_msg_title.is_empty()
+                        && !user_msg_title.trim().is_empty()
                         && !looks_like_raw_json(&user_msg_title)
+                        && !title_matches_card
                     {
                         text = user_msg_title.clone();
-                    } else if looks_like_raw_json(&text) {
+                    } else if looks_like_raw_json(&text)
+                        || title_matches_card
+                        || text_matches_card
+                    {
                         text.clear();
                     }
                     let card_title = if !media_title.is_empty() {
@@ -3670,6 +3702,14 @@ pub async fn forward_many(
     res
 }
 
+/// Quét SQLite khôi phục các hội thoại chưa đọc đang có nhắc tên mình theo UID (`mentions[].uid` / `-1`).
+pub fn unread_mention_thread_ids(
+    my_uid: &str,
+    unread_threads: &[(String, i64, bool)],
+) -> Vec<String> {
+    core().db.unread_mention_thread_ids(my_uid, unread_threads)
+}
+
 /// Chuyển tiếp tin nhắn gốc từ SQLite theo `msg_id`/`cli_id` tới danh sách hội thoại đích.
 pub async fn forward_msg_by_id(
     tid: &str,
@@ -4540,6 +4580,25 @@ pub async fn parse_link_preview(url: &str) -> Result<serde_json::Value, String> 
     let _permit = sem.acquire().await.map_err(|_| "semaphore đóng".to_string())?;
     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     core().parse_link(url).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn send_link_with_id(
+    tid: &str,
+    url: &str,
+    title: &str,
+    desc: &str,
+    thumb: &str,
+    thumb_w: u32,
+    thumb_h: u32,
+    msg_text: &str,
+    client_id: i64,
+) -> Result<serde_json::Value, String> {
+    core()
+        .send_link_with_id(
+            tid, url, title, desc, thumb, thumb_w, thumb_h, msg_text, client_id,
+        )
+        .await
 }
 
 pub async fn conv(tid: &str, kind: &str, on: bool) -> Result<(), String> {

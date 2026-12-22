@@ -3322,7 +3322,16 @@ fn render_bubble_body(
                         .flex()
                         .flex_col()
                         .gap(px(4.0));
-                    if !msg.text.trim().is_empty()
+                    let trimmed_msg = msg.text.trim();
+                    let duplicates_card = crate::ui::common::matches_link_card_copy(
+                        trimmed_msg,
+                        &att.title,
+                    ) || crate::ui::common::matches_link_card_copy(
+                        trimmed_msg,
+                        &att.detail,
+                    );
+                    if !trimmed_msg.is_empty()
+                        && !duplicates_card
                         && !is_placeholder_text(&msg.text)
                         && !api::looks_like_raw_json(&msg.text)
                     {
@@ -3386,15 +3395,22 @@ fn render_bubble_body(
         if let Some(bank) = parse_bank_syntax(&plain) {
             col = col.child(render_bank_card(store, &bank, pal, lang, cx));
         } else if let Some(first_url) = extract_first_url(&plain) {
-            col = col.child(render_link_preview_card(
-                store,
-                &first_url,
-                None,
-                None,
-                None,
-                pal,
-                cx,
-            ));
+            let suppressed = {
+                let s = store.read(cx);
+                (!msg.cli_id.is_empty() && s.suppressed_link_preview_ids.contains(&msg.cli_id))
+                    || (!msg.id.is_empty() && s.suppressed_link_preview_ids.contains(&msg.id))
+            };
+            if !suppressed {
+                col = col.child(render_link_preview_card(
+                    store,
+                    &first_url,
+                    None,
+                    None,
+                    None,
+                    pal,
+                    cx,
+                ));
+            }
         }
         return col.into_any_element();
     }
@@ -3447,15 +3463,22 @@ fn render_bubble_body(
     if let Some(bank) = parse_bank_syntax(&plain) {
         col = col.child(render_bank_card(store, &bank, pal, lang, cx));
     } else if let Some(first_url) = extract_first_url(&plain) {
-        col = col.child(render_link_preview_card(
-            store,
-            &first_url,
-            None,
-            None,
-            None,
-            pal,
-            cx,
-        ));
+        let suppressed = {
+            let s = store.read(cx);
+            (!msg.cli_id.is_empty() && s.suppressed_link_preview_ids.contains(&msg.cli_id))
+                || (!msg.id.is_empty() && s.suppressed_link_preview_ids.contains(&msg.id))
+        };
+        if !suppressed {
+            col = col.child(render_link_preview_card(
+                store,
+                &first_url,
+                None,
+                None,
+                None,
+                pal,
+                cx,
+            ));
+        }
     }
 
     col.into_any_element()

@@ -241,7 +241,27 @@ pub fn is_placeholder_text(text: &str) -> bool {
             | "[Vị trí]"
             | "[Tin nhắn]"
             | "[Danh thiếp]"
+            | "[Liên kết]"
+            | "[Link]"
     )
+}
+
+/// Kiểm tra văn bản tin nhắn có trùng nội dung với tiêu đề/mô tả thẻ link sau khi chuẩn hoá
+/// khoảng trắng (máy chủ Zalo thường gộp `\n\n` thành `" "` hoặc cắt ngắn kèm `...`).
+pub fn matches_link_card_copy(msg_txt: &str, card_txt: &str) -> bool {
+    let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let a = norm(msg_txt);
+    let b = norm(card_txt);
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    let a_stem = a.trim_end_matches("...").trim_end_matches('…').trim();
+    let b_stem = b.trim_end_matches("...").trim_end_matches('…').trim();
+    let min_chars = a_stem.chars().count().min(b_stem.chars().count());
+    min_chars >= 20 && (a_stem.starts_with(b_stem) || b_stem.starts_with(a_stem))
 }
 
 /// Chữ cái đầu cho avatar fallback theo chuẩn Zalo: ký tự đầu **tên** (từ cuối cùng —

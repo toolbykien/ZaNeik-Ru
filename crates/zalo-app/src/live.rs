@@ -1528,8 +1528,13 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
             {
                 let already_recalled = !inserted
                     && crate::chat::is_message_recalled_in_db(&core.db, &thread, mid_opt, cid_opt);
+                let is_link_msg = msg_type == "chat.link"
+                    || (msg_type == "chat.recommended"
+                        && content_json.to_ascii_lowercase().contains("recommened.link"));
                 let (eff_label, eff_type): (String, &str) = if already_recalled {
                     ("Tin nhắn đã được thu hồi".to_string(), "chat.undo")
+                } else if is_link_msg {
+                    ("[Liên kết]".to_string(), msg_type.as_str())
                 } else {
                     (text.chars().take(120).collect(), msg_type.as_str())
                 };

@@ -51,7 +51,7 @@ rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
 notify-rust = { version = "4.19.0", default-features = false, features = ["z"] }
 zbus = { version = "6", default-features = false, features = ["proxy", "default-rt"] }
 ksni = { version = "0.3", default-features = false, features = ["tokio"] }
-x11rb = "0.13"
+x11rb = { version = "0.13", features = ["randr"] }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 tract-onnx = "0.23"

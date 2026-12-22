@@ -2084,6 +2084,26 @@ fn meta_from_parse(v: &serde_json::Value) -> Option<LinkMeta> {
     })
 }
 
+/// Nạp sẵn kết quả `parse_link_preview` từ thanh xem trước của ô soạn tin vào cache
+/// để bong bóng tin nhắn sau khi gửi hiển thị ảnh/tiêu đề ngay lập tức không nháy trống.
+pub fn seed_link_cache(url: &str, title: String, desc: String, image: String, host: String) {
+    if title.is_empty() && desc.is_empty() && image.is_empty() {
+        return;
+    }
+    if let Ok(mut g) = link_cache().write() {
+        g.inflight.remove(url);
+        g.insert(
+            url.to_string(),
+            Some(LinkMeta {
+                title,
+                desc,
+                image,
+                host,
+            }),
+        );
+    }
+}
+
 fn lookup_or_fetch_link_meta(store: &Entity<AppStore>, url: &str, cx: &mut App) -> Option<LinkMeta> {
     if let Ok(g) = link_cache().read() {
         if let Some(cached) = g.get(url) {
@@ -2134,10 +2154,14 @@ pub fn render_link_preview_card(
 ) -> AnyElement {
     let lang = store.read(cx).lang();
     let is_meet = is_meet_url(url);
-    let fb_title = fallback_title.map(str::trim).filter(|s| !s.is_empty());
-    let fb_desc = fallback_desc.map(str::trim).filter(|s| !s.is_empty());
+    let fb_title = fallback_title
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with("http://") && !s.starts_with("https://"));
+    let fb_desc = fallback_desc
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with("http://") && !s.starts_with("https://"));
     let fb_thumb = fallback_thumb.map(str::trim).filter(|s| !s.is_empty());
-    // Nếu Zalo `recommened.link` đã cấp sẵn tiêu đề kèm ảnh hoặc mô tả (vd. MoMo Quỹ, GitLab MR...)
+    // Nếu Zalo `recommened.link` đã cấp sẵn tiêu đề thật (không phải URL thô) kèm ảnh hoặc mô tả
     // thì hiển thị ngay (không bị parselink 403/trễ ghi đè hay trống mất nội dung).
     let meta = if fb_title.is_some() && (fb_thumb.is_some() || fb_desc.is_some()) {
         None
@@ -2228,16 +2252,8 @@ pub fn render_link_preview_card(
         .gap(px(6.0));
 
     if !image.is_empty() {
-        let banner_h = if let Some(hit) =
-            crate::ui::common::request_image_for_store(store, &image, 640, 0, cx)
-        {
-            let sz = hit.size(0);
-            let nw = (sz.width.0 as f32).max(1.0);
-            let nh = (sz.height.0 as f32).max(1.0);
-            ((card_w * nh) / nw).clamp(146.0, 200.0)
-        } else {
-            180.0
-        };
+        // Kích thước ảnh xem trước mặc định cố định tỉ lệ 16:9.
+        let banner_h = (card_w * 9.0 / 16.0).round();
         card = card.child(
             div()
                 .w_full()

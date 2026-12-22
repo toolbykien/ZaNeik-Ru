@@ -1,0 +1,4 @@
+# Ẩn cảnh báo vô hại LNK4099 (thiếu file PDB debug của thư viện C tĩnh như vendored OpenSSL)
+# khi build bản dev trên Windows MSVC.
+[target.'cfg(all(target_os = "windows", target_env = "msvc"))']
+rustflags = ["-C", "link-arg=/IGNORE:4099"]

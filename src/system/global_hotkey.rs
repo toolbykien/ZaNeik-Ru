@@ -8,12 +8,91 @@
 //! - **macOS:** giữ lối gọi sạch (kích hoạt chụp ngầm qua khay hệ thống hoặc
 //!   phím tắt trong ứng dụng).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use crate::system::EventTx;
 use crate::system::window_state::HotkeyPrefs;
 
 static SUSPENDED: AtomicBool = AtomicBool::new(false);
+/// Trạng thái đăng ký thực tế của 2 phím tắt chụp màn hình toàn cục (`0=chưa rõ, 1=sẵn sàng, 2=bị chiếm`).
+static HOTKEY_WITH_STATE: AtomicU8 = AtomicU8::new(0);
+static HOTKEY_HIDE_STATE: AtomicU8 = AtomicU8::new(0);
+
+/// Trạng thái khả dụng của một tổ hợp phím tắt (kiểu ShareX):
+/// - `Available` (xanh lá): sẵn sàng / đã đăng ký thành công bởi ZaNeik.
+/// - `Occupied` (đỏ): đang bị ứng dụng khác chiếm trên hệ thống (vd Zalo PC giữ `Ctrl+Alt+S`).
+/// - `LocalOnly` (vàng): chỉ dùng trong ứng dụng hoặc nền tảng không hỗ trợ thăm dò toàn cục (Wayland/macOS).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HotkeyStatus {
+    Available,
+    Occupied,
+    LocalOnly,
+}
+
+/// Thăm dò nhẹ 1 lần (không chạy daemon nền) trạng thái khả dụng của toàn bộ 9 phím tắt.
+pub fn probe_all_hotkeys(prefs: &HotkeyPrefs) -> HashMap<String, HotkeyStatus> {
+    let mut out = HashMap::with_capacity(9);
+    let fields = [
+        ("find_in_chat", prefs.find_in_chat.as_str(), false, false),
+        ("find_global", prefs.find_global.as_str(), false, false),
+        ("quick_switch", prefs.quick_switch.as_str(), false, false),
+        ("toggle_sidebar", prefs.toggle_sidebar.as_str(), false, false),
+        ("open_settings", prefs.open_settings.as_str(), false, false),
+        ("lock_app", prefs.lock_app.as_str(), false, false),
+        (
+            "screenshot_with_zaneik",
+            prefs.screenshot_with_zaneik.as_str(),
+            true,
+            false,
+        ),
+        (
+            "screenshot_hide_zaneik",
+            prefs.screenshot_hide_zaneik.as_str(),
+            true,
+            true,
+        ),
+        ("quit_app", prefs.quit_app.as_str(), false, false),
+    ];
+    for (key, combo, is_global_shot, is_hide_slot) in fields {
+        let status = probe_single_hotkey(combo, is_global_shot, is_hide_slot);
+        out.insert(key.to_string(), status);
+    }
+    out
+}
+
+pub fn probe_single_hotkey(
+    combo: &str,
+    is_global_screenshot: bool,
+    is_hide_slot: bool,
+) -> HotkeyStatus {
+    if is_global_screenshot {
+        let live = if is_hide_slot {
+            HOTKEY_HIDE_STATE.load(Ordering::Relaxed)
+        } else {
+            HOTKEY_WITH_STATE.load(Ordering::Relaxed)
+        };
+        if live == 1 {
+            return HotkeyStatus::Available;
+        }
+        if live == 2 {
+            return HotkeyStatus::Occupied;
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        return win_impl::probe_combo_once(combo, is_global_screenshot);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        return linux_impl::probe_combo_once(combo);
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        let _ = combo;
+        HotkeyStatus::LocalOnly
+    }
+}
 
 /// Tổ hợp phím đã phân tích từ chuỗi chuẩn hoá của [`HotkeyPrefs`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -345,13 +424,21 @@ mod win_impl {
                             PRTSC_HIDE_MASK.store(mask, Ordering::SeqCst);
                         }
                     }
+                    let slot_atomic = if id == HOTKEY_ID_WITH {
+                        &super::HOTKEY_WITH_STATE
+                    } else {
+                        &super::HOTKEY_HIDE_STATE
+                    };
                     if RegisterHotKey(ptr::null_mut(), id, mods, vk) != 0 {
+                        slot_atomic.store(1, Ordering::Relaxed);
                         info!("[global-hotkey] đã đăng ký phím tắt chụp màn hình ({label}): {combo}");
                     } else if is_prtsc {
                         // Windows 11 Snipping Tool thường giữ RegisterHotKey(VK_SNAPSHOT);
                         // WH_KEYBOARD_LL phía dưới vẫn bắt PrtSc ổn định trên mọi cửa sổ.
+                        slot_atomic.store(1, Ordering::Relaxed);
                         info!("[global-hotkey] RegisterHotKey({combo}) bị chiếm; dùng WH_KEYBOARD_LL cho ({label})");
                     } else {
+                        slot_atomic.store(2, Ordering::Relaxed);
                         warn!("[global-hotkey] không đăng ký được phím tắt {combo} ({label}) — có thể đang bị ứng dụng khác chiếm");
                         if notify_on_fail {
                             let _ = event_tx.send((
@@ -434,6 +521,27 @@ mod win_impl {
                 unregister_all();
                 HOTKEY_TID.store(0, Ordering::SeqCst);
             });
+    }
+
+    pub fn probe_combo_once(combo: &str, is_global_screenshot: bool) -> super::HotkeyStatus {
+        let Some(parsed) = parse_hotkey_combo(combo, false) else {
+            return super::HotkeyStatus::LocalOnly;
+        };
+        let Some((mods, vk)) = to_win32(&parsed) else {
+            return super::HotkeyStatus::LocalOnly;
+        };
+        if vk == VK_SNAPSHOT && is_global_screenshot {
+            return super::HotkeyStatus::Available;
+        }
+        const PROBE_ID: i32 = 9001;
+        unsafe {
+            if RegisterHotKey(ptr::null_mut(), PROBE_ID, mods, vk) != 0 {
+                let _ = UnregisterHotKey(ptr::null_mut(), PROBE_ID);
+                super::HotkeyStatus::Available
+            } else {
+                super::HotkeyStatus::Occupied
+            }
+        }
     }
 
     pub fn notify_reload() {
@@ -570,18 +678,33 @@ mod linux_impl {
                                     if let Some(ks) = key_to_keysym(&parsed.key) {
                                         if let Some(kc) = resolve_keycode(&conn, &setup, ks) {
                                             let mask = x11_mod_mask(&parsed);
+                                            let mut ok = true;
                                             for &ex in &extra_masks {
-                                                let _ = conn.grab_key(
-                                                    false,
-                                                    root,
-                                                    ModMask::from(mask | ex),
-                                                    kc,
-                                                    GrabMode::ASYNC,
-                                                    GrabMode::ASYNC,
-                                                );
+                                                if conn
+                                                    .grab_key(
+                                                        false,
+                                                        root,
+                                                        ModMask::from(mask | ex),
+                                                        kc,
+                                                        GrabMode::ASYNC,
+                                                        GrabMode::ASYNC,
+                                                    )
+                                                    .and_then(|c| c.check())
+                                                    .is_err()
+                                                {
+                                                    ok = false;
+                                                }
                                             }
-                                            grabbed.push((kc, mask, exclude));
-                                            info!("[global-hotkey] X11 grab phím chụp màn hình: {combo}");
+                                            let slot_atomic = if exclude {
+                                                &super::HOTKEY_HIDE_STATE
+                                            } else {
+                                                &super::HOTKEY_WITH_STATE
+                                            };
+                                            slot_atomic.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
+                                            if ok {
+                                                grabbed.push((kc, mask, exclude));
+                                                info!("[global-hotkey] X11 grab phím chụp màn hình: {combo}");
+                                            }
                                         }
                                     }
                                 }
@@ -617,6 +740,50 @@ mod linux_impl {
                     }
                 }
             });
+    }
+
+    pub fn probe_combo_once(combo: &str) -> super::HotkeyStatus {
+        let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        let has_display = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+        if has_wayland || !has_display {
+            return super::HotkeyStatus::LocalOnly;
+        }
+        let Some(parsed) = parse_hotkey_combo(combo, false) else {
+            return super::HotkeyStatus::LocalOnly;
+        };
+        let Some(ks) = key_to_keysym(&parsed.key) else {
+            return super::HotkeyStatus::LocalOnly;
+        };
+        let Ok((conn, screen_num)) = x11rb::connect(None) else {
+            return super::HotkeyStatus::LocalOnly;
+        };
+        let setup = conn.setup().clone();
+        let Some(screen) = setup.roots.get(screen_num) else {
+            return super::HotkeyStatus::LocalOnly;
+        };
+        let root = screen.root;
+        let Some(kc) = resolve_keycode(&conn, &setup, ks) else {
+            return super::HotkeyStatus::LocalOnly;
+        };
+        let mask = x11_mod_mask(&parsed);
+        let ok = conn
+            .grab_key(
+                false,
+                root,
+                ModMask::from(mask),
+                kc,
+                GrabMode::ASYNC,
+                GrabMode::ASYNC,
+            )
+            .and_then(|c| c.check())
+            .is_ok();
+        if ok {
+            let _ = conn.ungrab_key(kc, root, ModMask::from(mask));
+            let _ = conn.flush();
+            super::HotkeyStatus::Available
+        } else {
+            super::HotkeyStatus::Occupied
+        }
     }
 
     pub fn notify_reload() {

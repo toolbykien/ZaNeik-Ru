@@ -481,7 +481,45 @@ impl AppCore {
 
         let _ = tokio::fs::create_dir_all(&dir).await;
 
-        let client = self.http_client()?;
+        let host_str = parsed.host_str().unwrap_or("");
+        let is_zalo_host = is_zalo_cdn_host(host_str);
+        let is_fb_lookaside = host_str.eq_ignore_ascii_case("lookaside.fbsbx.com")
+            || host_str.to_ascii_lowercase().ends_with(".fbsbx.com");
+        let client = if is_zalo_host {
+            self.http_client()?
+        } else if is_fb_lookaside {
+            static FB_CRAWLER_IMG_CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+                std::sync::OnceLock::new();
+            FB_CRAWLER_IMG_CLIENT
+                .get_or_init(|| {
+                    reqwest::Client::builder()
+                        .connect_timeout(Duration::from_secs(5))
+                        .timeout(Duration::from_secs(12))
+                        .pool_idle_timeout(Duration::from_secs(15))
+                        .user_agent("facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)")
+                        .build()
+                        .map_err(|e| e.to_string())
+                })
+                .as_ref()
+                .map_err(|e| e.clone())?
+                .clone()
+        } else {
+            static EXT_IMG_CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+                std::sync::OnceLock::new();
+            EXT_IMG_CLIENT
+                .get_or_init(|| {
+                    reqwest::Client::builder()
+                        .connect_timeout(Duration::from_secs(5))
+                        .timeout(Duration::from_secs(12))
+                        .pool_idle_timeout(Duration::from_secs(15))
+                        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+                        .build()
+                        .map_err(|e| e.to_string())
+                })
+                .as_ref()
+                .map_err(|e| e.clone())?
+                .clone()
+        };
         // Thử lại 1 lần sau 250ms khi gặp lỗi mạng thoáng qua, HTTP 429 hoặc 5xx từ CDN Zalo
         // (thường xảy ra khi danh sách hội thoại tải đồng loạt nhiều avatar cùng lúc).
         let mut last_err = String::new();
@@ -588,7 +626,45 @@ impl AppCore {
             }
         }
 
-        let client = self.http_client()?;
+        let host_str = parsed.host_str().unwrap_or("");
+        let is_zalo_host = is_zalo_cdn_host(host_str);
+        let is_fb_lookaside = host_str.eq_ignore_ascii_case("lookaside.fbsbx.com")
+            || host_str.to_ascii_lowercase().ends_with(".fbsbx.com");
+        let client = if is_zalo_host {
+            self.http_client()?
+        } else if is_fb_lookaside {
+            static FB_CRAWLER_IMG_CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+                std::sync::OnceLock::new();
+            FB_CRAWLER_IMG_CLIENT
+                .get_or_init(|| {
+                    reqwest::Client::builder()
+                        .connect_timeout(Duration::from_secs(5))
+                        .timeout(Duration::from_secs(12))
+                        .pool_idle_timeout(Duration::from_secs(15))
+                        .user_agent("facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)")
+                        .build()
+                        .map_err(|e| e.to_string())
+                })
+                .as_ref()
+                .map_err(|e| e.clone())?
+                .clone()
+        } else {
+            static EXT_IMG_CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+                std::sync::OnceLock::new();
+            EXT_IMG_CLIENT
+                .get_or_init(|| {
+                    reqwest::Client::builder()
+                        .connect_timeout(Duration::from_secs(5))
+                        .timeout(Duration::from_secs(12))
+                        .pool_idle_timeout(Duration::from_secs(15))
+                        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+                        .build()
+                        .map_err(|e| e.to_string())
+                })
+                .as_ref()
+                .map_err(|e| e.clone())?
+                .clone()
+        };
         let resp = client.get(url).send().await.map_err(|e| e.to_string())?;
         if !resp.status().is_success() {
             return Err(format!("tải ảnh: HTTP {}", resp.status()));
@@ -1757,6 +1833,18 @@ impl AppCore {
         plan: &UploadPlan,
         parts: &crate::core::SessionParts,
     ) -> Result<Value, String> {
+        self.upload_chunks_inner(thread_id, path, plan, parts, true)
+            .await
+    }
+
+    async fn upload_chunks_inner(
+        &self,
+        thread_id: &str,
+        path: &std::path::Path,
+        plan: &UploadPlan,
+        parts: &crate::core::SessionParts,
+        emit_progress: bool,
+    ) -> Result<Value, String> {
         use tokio::io::AsyncReadExt as _;
         let mut file = tokio::fs::File::open(path)
             .await
@@ -1891,15 +1979,87 @@ impl AppCore {
                 .get("data")
                 .cloned()
                 .unwrap_or(decoded);
-            self.emit(
-                "upload-progress",
-                json!({"id": upload_id, "done": (i + 1) as u64, "total": plan.chunks}),
-            );
+            if emit_progress {
+                self.emit(
+                    "upload-progress",
+                    json!({"id": upload_id, "done": (i + 1) as u64, "total": plan.chunks}),
+                );
+            }
         }
         if std::env::var("ZALO_SIDECAR_DEBUG").is_ok() {
             eprintln!("[upload] chunk result: {last}");
         }
         Ok(last)
+    }
+
+    /// Tải ảnh thumbnail của thẻ liên kết lên CDN Zalo (`photo_original/upload`, KHÔNG gửi tin
+    /// ảnh riêng) để nhận URL `normalUrl` công khai trên `zdn.vn`:
+    /// - Đảm bảo máy đối phương luôn xem được ảnh preview kể cả khi nguồn gốc là
+    ///   `lookaside.fbsbx.com` (bài viết chỉ có ảnh trên Facebook yêu cầu crawler UA).
+    /// - Cắt gọn tỉ lệ dọc tối đa 9:16 trực tiếp trên ảnh gửi đi để tỉ lệ ảnh đồng bộ giữa
+    ///   ZaNeik và thiết bị người nhận.
+    pub(crate) async fn upload_link_thumb_bytes(
+        &self,
+        thread_id: &str,
+        raw_img: &[u8],
+    ) -> Result<(String, u32, u32), String> {
+        let bytes = raw_img.to_vec();
+        let (tmp_dir, tmp_path, plan, final_w, final_h) =
+            tokio::task::spawn_blocking(move || -> Result<_, String> {
+                let img = image::load_from_memory(&bytes)
+                    .map_err(|e| format!("giải mã ảnh thumbnail: {e}"))?;
+                let (orig_w, orig_h) = (img.width(), img.height());
+                if orig_w == 0 || orig_h == 0 {
+                    return Err("kích thước ảnh thumbnail không hợp lệ".to_string());
+                }
+                let final_img = if orig_w > 1280 || orig_h > 1280 {
+                    img.resize(1280, 1280, image::imageops::FilterType::Triangle)
+                } else {
+                    img
+                };
+                let (fw, fh) = (final_img.width(), final_img.height());
+                let tmp_dir = create_private_temp_dir("zaneik-link-thumb")?;
+                let tmp_path = tmp_dir.join(format!("link-thumb-{}.jpg", nonce()));
+                let rgb = final_img.to_rgb8();
+                if let Err(e) = rgb.save_with_format(&tmp_path, image::ImageFormat::Jpeg) {
+                    let _ = std::fs::remove_dir_all(&tmp_dir);
+                    return Err(format!("lưu ảnh thumbnail tạm: {e}"));
+                }
+                let plan = match plan_upload(&tmp_path) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let _ = std::fs::remove_dir_all(&tmp_dir);
+                        return Err(e);
+                    }
+                };
+                Ok((tmp_dir, tmp_path, plan, fw, fh))
+            })
+            .await
+            .map_err(|e| format!("xử lý ảnh thumbnail: {e}"))??;
+
+        let parts = match self.session_parts() {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                return Err(e);
+            }
+        };
+        let up_res = self
+            .upload_chunks_inner(thread_id, &tmp_path, &plan, &parts, false)
+            .await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let up = up_res?;
+
+        let cdn_url = up
+            .get("normalUrl")
+            .or_else(|| up.get("hdUrl"))
+            .or_else(|| up.get("thumbUrl"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+            .map(str::to_string)
+            .ok_or_else(|| "không lấy được URL CDN từ photo_original/upload".to_string())?;
+        Ok((cdn_url, final_w, final_h))
     }
 
     /// Gửi message tham chiếu file vừa upload (ảnh: `photo_original/send`,
@@ -2491,7 +2651,7 @@ fn legacy_cache_key(url: &str, width: u32) -> String {
 /// Thêm `zalo.me` — file Zalo nhiều khi nằm trên `*.chat.zalo.me`/
 /// `tt-files-wpa.chat.zalo.me` (asyncfile), trước đây bị chặn
 /// "host media không hợp lệ" với tin đồng bộ từ điện thoại.
-pub fn photo_host_allowed(host: &str) -> bool {
+pub(crate) fn is_zalo_cdn_host(host: &str) -> bool {
     let h = host.to_ascii_lowercase();
     matches!(
         h.as_str(),
@@ -2502,10 +2662,7 @@ pub fn photo_host_allowed(host: &str) -> bool {
             | "zedcdn.me"
             | "bmcdn.me"
             | "zaloapp.com"
-            | "giphy.com"
             | "zalo.me"
-            | "img.vietqr.io"
-            | "tile.openstreetmap.org"
     ) || h.ends_with(".zdn.vn")
         || h.ends_with(".zadn.vn")
         || h.ends_with(".dlfl.vn")
@@ -2513,9 +2670,36 @@ pub fn photo_host_allowed(host: &str) -> bool {
         || h.ends_with(".zedcdn.me")
         || h.ends_with(".bmcdn.me")
         || h.ends_with(".zaloapp.com")
+        || h.ends_with(".zalo.me")
+}
+
+pub fn photo_host_allowed(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    is_zalo_cdn_host(&h)
+        || matches!(
+            h.as_str(),
+            "giphy.com"
+                | "img.vietqr.io"
+                | "tile.openstreetmap.org"
+                | "fbcdn.net"
+                | "fbsbx.com"
+                | "cdninstagram.com"
+                | "ytimg.com"
+                | "twimg.com"
+                | "tiktokcdn.com"
+                | "tiktokcdn-us.com"
+                | "githubusercontent.com"
+        )
         || h.ends_with(".giphy.com")
         || h.ends_with(".tenor.com")
-        || h.ends_with(".zalo.me")
+        || h.ends_with(".fbcdn.net")
+        || h.ends_with(".fbsbx.com")
+        || h.ends_with(".cdninstagram.com")
+        || h.ends_with(".ytimg.com")
+        || h.ends_with(".twimg.com")
+        || h.ends_with(".tiktokcdn.com")
+        || h.ends_with(".tiktokcdn-us.com")
+        || h.ends_with(".githubusercontent.com")
 }
 
 /// Giải mã mọi định dạng ảnh từ CDN Zalo không cần GTK/GDK:

@@ -608,11 +608,12 @@ pub fn pixel_hex(screen: &image::RgbaImage, ix: f32, iy: f32) -> (u32, i32, i32)
     (((p[0] as u32) << 16) | ((p[1] as u32) << 8) | p[2] as u32, x, y)
 }
 
-/// Kính lúp pixel phóng đại quanh con trỏ: lưới pixel thật + dòng info
-/// `(x, y) · #RRGGBB · {zoom}×`, tự lật sang góc đối diện khi sát mép.
+/// Kính lúp pixel phóng đại quanh điểm neo `anchor_img` (con trỏ chuột hoặc tay cầm resize):
+/// lưới pixel thật + dòng info `(x, y) · #RRGGBB · {zoom}×`, tự lật sang góc đối diện khi sát mép.
 pub fn build_loupe(
     state: &EditorState,
     screen: &image::RgbaImage,
+    anchor_img: (f32, f32),
     vp_w: f32,
     vp_h: f32,
     pal: Palette,
@@ -622,8 +623,8 @@ pub fn build_loupe(
         return None;
     }
     let (cx, cy, rgb, px_i, py_i) = {
-        let (rgb, x, y) = pixel_hex(screen, state.cursor_img.0, state.cursor_img.1);
-        (state.cursor_img.0, state.cursor_img.1, rgb, x, y)
+        let (rgb, x, y) = pixel_hex(screen, anchor_img.0, anchor_img.1);
+        (anchor_img.0, anchor_img.1, rgb, x, y)
     };
     let _ = (cx, cy);
     let cell: f32 = match state.loupe_zoom {

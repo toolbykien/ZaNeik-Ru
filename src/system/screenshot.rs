@@ -13,6 +13,17 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Gợi ý vùng màn hình đang hoạt động (từ GPUI `window.display(cx)` / `cx.displays()`)
+/// để cắt đúng màn hình trên Wayland/macOS và đối chiếu ngược lại `display_id` khi mở overlay 1:1.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CaptureMonitorHint {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub scale_factor: f32,
+}
+
 /// Ảnh màn hình đã chụp: RGBA thuần + kích thước vật lý + hệ số scale gợi ý.
 #[derive(Clone, Debug)]
 pub struct CapturedScreen {
@@ -377,23 +388,99 @@ pub fn format_hotkey_hint(combo: &str, is_macos: bool) -> String {
     }
 }
 
-/// Chụp toàn màn hình. Chỉ chạy trên nền (`spawn_bg`), không chặn UI.
-pub async fn capture_screen(scale_hint: f32) -> Result<CapturedScreen, CaptureError> {
+/// Chọn hình chữ nhật màn hình `(x, y, w, h)` chứa điểm `(px, py)` (hoặc gần nhất) từ danh sách màn hình.
+pub fn select_monitor_rect(
+    monitors: &[(i32, i32, u32, u32)],
+    px: i32,
+    py: i32,
+) -> Option<(i32, i32, u32, u32)> {
+    let valid: Vec<(i32, i32, u32, u32)> = monitors
+        .iter()
+        .copied()
+        .filter(|&(_, _, w, h)| w > 0 && h > 0)
+        .collect();
+    if valid.is_empty() {
+        return None;
+    }
+    if let Some(hit) = valid.iter().copied().find(|&(mx, my, mw, mh)| {
+        let right = (mx as i64).saturating_add(mw as i64);
+        let bottom = (my as i64).saturating_add(mh as i64);
+        (px as i64) >= (mx as i64)
+            && (px as i64) < right
+            && (py as i64) >= (my as i64)
+            && (py as i64) < bottom
+    }) {
+        return Some(hit);
+    }
+    valid.into_iter().min_by_key(|&(mx, my, mw, mh)| {
+        let cx = (mx as i64).saturating_add((mw as i64) / 2);
+        let cy = (my as i64).saturating_add((mh as i64) / 2);
+        let dx = (px as i64).saturating_sub(cx);
+        let dy = (py as i64).saturating_sub(cy);
+        dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy))
+    })
+}
+
+/// Cắt ảnh chụp gộp nhiều màn hình (vd Wayland portal) về đúng vùng màn hình đang hoạt động
+/// dựa trên `hint` (khi ảnh lớn hơn kích thước 1 màn hình).
+pub fn crop_captured_to_monitor_hint(
+    captured: CapturedScreen,
+    hint: CaptureMonitorHint,
+) -> CapturedScreen {
+    if hint.width == 0 || hint.height == 0 {
+        return captured;
+    }
+    let scale = normalize_scale(hint.scale_factor);
+    let phys_w = ((hint.width as f32) * scale).round().max(1.0) as u32;
+    let phys_h = ((hint.height as f32) * scale).round().max(1.0) as u32;
+    // Nếu ảnh đã khớp (hoặc nhỏ hơn) kích thước 1 màn hình này thì giữ nguyên, chỉ gắn origin.
+    if captured.width <= phys_w.saturating_add(4) && captured.height <= phys_h.saturating_add(4) {
+        return CapturedScreen {
+            origin_x: hint.x,
+            origin_y: hint.y,
+            scale_factor: scale,
+            ..captured
+        };
+    }
+    // Ảnh lớn hơn 1 màn hình (Wayland portal gộp nhiều màn hình): cắt theo toạ độ vật lý tương ứng.
+    let cx = ((hint.x as f32) * scale).round().max(0.0) as u32;
+    let cy = ((hint.y as f32) * scale).round().max(0.0) as u32;
+    if cx < captured.width && cy < captured.height {
+        let cw = phys_w.min(captured.width - cx);
+        let ch = phys_h.min(captured.height - cy);
+        if cw > 0 && ch > 0 {
+            let sub = image::imageops::crop_imm(&captured.rgba, cx, cy, cw, ch).to_image();
+            return captured_from_rgba(sub, scale, hint.x, hint.y);
+        }
+    }
+    captured
+}
+
+/// Chụp đúng màn hình đang hoạt động (theo vị trí con trỏ chuột hoặc cửa sổ ZaNeik).
+/// Chỉ chạy trên nền (`spawn_bg`), không chặn UI.
+pub async fn capture_screen(
+    scale_hint: f32,
+    monitor_hint: Option<CaptureMonitorHint>,
+) -> Result<CapturedScreen, CaptureError> {
     #[cfg(target_os = "linux")]
     {
-        return capture_linux(scale_hint).await;
+        return capture_linux(scale_hint, monitor_hint).await;
     }
     #[cfg(target_os = "windows")]
     {
-        return tokio::task::spawn_blocking(move || capture_windows_blocking(scale_hint))
-            .await
-            .map_err(|e| CaptureError::Failed(format!("luồng chụp Windows lỗi: {e}")))?;
+        return tokio::task::spawn_blocking(move || {
+            capture_windows_blocking(scale_hint, monitor_hint)
+        })
+        .await
+        .map_err(|e| CaptureError::Failed(format!("luồng chụp Windows lỗi: {e}")))?;
     }
     #[cfg(target_os = "macos")]
     {
-        return tokio::task::spawn_blocking(move || capture_macos_blocking(scale_hint))
-            .await
-            .map_err(|e| CaptureError::Failed(format!("luồng chụp macOS lỗi: {e}")))?;
+        return tokio::task::spawn_blocking(move || {
+            capture_macos_blocking(scale_hint, monitor_hint)
+        })
+        .await
+        .map_err(|e| CaptureError::Failed(format!("luồng chụp macOS lỗi: {e}")))?;
     }
     #[allow(unreachable_code)]
     Err(CaptureError::BackendUnavailable(
@@ -452,10 +539,15 @@ fn capture_via_cli_linux(
     )))
 }
 
-/// Chụp qua X11 `x11rb` (chạy đồng bộ, gọi từ `spawn_blocking`).
+/// Chụp qua X11 `x11rb` + RandR trên đúng màn hình nơi con trỏ chuột đang đứng
+/// (chạy đồng bộ, gọi từ `spawn_blocking`).
 #[cfg(target_os = "linux")]
-fn capture_x11_blocking(scale_hint: f32) -> Result<CapturedScreen, CaptureError> {
+fn capture_x11_blocking(
+    scale_hint: f32,
+    monitor_hint: Option<CaptureMonitorHint>,
+) -> Result<CapturedScreen, CaptureError> {
     use x11rb::connection::Connection as _;
+    use x11rb::protocol::randr::ConnectionExt as RandrExt;
     use x11rb::protocol::xproto::{ConnectionExt as _, ImageFormat, ImageOrder};
 
     let (conn, screen_num) = x11rb::connect(None)
@@ -466,27 +558,74 @@ fn capture_x11_blocking(scale_hint: f32) -> Result<CapturedScreen, CaptureError>
         .get(screen_num)
         .ok_or_else(|| CaptureError::Failed("X11 không có root screen hợp lệ".to_string()))?;
     let root = screen.root;
-    let w = screen.width_in_pixels;
-    let h = screen.height_in_pixels;
-    if w == 0 || h == 0 {
+    let root_w = screen.width_in_pixels;
+    let root_h = screen.height_in_pixels;
+    if root_w == 0 || root_h == 0 {
         return Err(CaptureError::Failed(
             "X11 root screen có kích thước rỗng".to_string(),
         ));
     }
+
+    // Xác định toạ độ con trỏ chuột (fallback về tâm `monitor_hint`) và chọn đúng màn hình RandR.
+    let (ptr_x, ptr_y) = conn
+        .query_pointer(root)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map(|r| (r.root_x as i32, r.root_y as i32))
+        .unwrap_or_else(|| {
+            monitor_hint
+                .map(|h| (h.x + (h.width as i32) / 2, h.y + (h.height as i32) / 2))
+                .unwrap_or((0, 0))
+        });
+
+    let randr_monitors: Vec<(i32, i32, u32, u32)> = conn
+        .randr_get_monitors(root, true)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map(|rep| {
+            rep.monitors
+                .into_iter()
+                .filter(|m| m.width > 0 && m.height > 0)
+                .map(|m| (m.x as i32, m.y as i32, m.width as u32, m.height as u32))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let (cap_x, cap_y, cap_w, cap_h) = select_monitor_rect(&randr_monitors, ptr_x, ptr_y)
+        .map(|(mx, my, mw, mh)| {
+            let x = mx.clamp(0, (root_w as i32).saturating_sub(1));
+            let y = my.clamp(0, (root_h as i32).saturating_sub(1));
+            let w = mw.min((root_w as u32).saturating_sub(x as u32)).max(1);
+            let h = mh.min((root_h as u32).saturating_sub(y as u32)).max(1);
+            (x as i16, y as i16, w as u16, h as u16)
+        })
+        .unwrap_or((0, 0, root_w, root_h));
+
     let msb_first = setup.image_byte_order == ImageOrder::MSB_FIRST;
     let reply = conn
-        .get_image(ImageFormat::Z_PIXMAP, root, 0, 0, w, h, u32::MAX)
+        .get_image(ImageFormat::Z_PIXMAP, root, cap_x, cap_y, cap_w, cap_h, u32::MAX)
         .map_err(|e| CaptureError::Failed(format!("X11 GetImage: {e}")))?
         .reply()
         .map_err(|e| CaptureError::Failed(format!("X11 GetImage reply: {e}")))?;
-    let rgba = x11_zpixmap_to_rgba(&reply.data, w as u32, h as u32, reply.depth, msb_first)
-        .ok_or_else(|| {
-            CaptureError::Failed(format!(
-                "dữ liệu X11 không hợp lệ (depth={} {}x{})",
-                reply.depth, w, h
-            ))
-        })?;
-    Ok(captured_from_rgba(rgba, scale_hint, 0, 0))
+    let rgba = x11_zpixmap_to_rgba(
+        &reply.data,
+        cap_w as u32,
+        cap_h as u32,
+        reply.depth,
+        msb_first,
+    )
+    .ok_or_else(|| {
+        CaptureError::Failed(format!(
+            "dữ liệu X11 không hợp lệ (depth={} {}x{})",
+            reply.depth, cap_w, cap_h
+        ))
+    })?;
+    Ok(captured_from_rgba(
+        rgba,
+        scale_hint,
+        cap_x as i32,
+        cap_y as i32,
+    ))
 }
 
 /// Chụp qua XDG Desktop Portal `org.freedesktop.portal.Screenshot` (zbus).
@@ -583,15 +722,32 @@ async fn capture_via_portal_linux(scale_hint: f32) -> Result<CapturedScreen, Cap
 }
 
 #[cfg(target_os = "linux")]
-async fn capture_linux(scale_hint: f32) -> Result<CapturedScreen, CaptureError> {
+async fn capture_linux(
+    scale_hint: f32,
+    monitor_hint: Option<CaptureMonitorHint>,
+) -> Result<CapturedScreen, CaptureError> {
+    let apply_hint = |captured: CapturedScreen| match monitor_hint {
+        Some(h) => crop_captured_to_monitor_hint(captured, h),
+        None => captured,
+    };
     let is_wayland = linux_env_present("WAYLAND_DISPLAY");
     if is_wayland {
         match capture_via_portal_linux(scale_hint).await {
-            Ok(captured) => return Ok(captured),
+            Ok(captured) => return Ok(apply_hint(captured)),
             // Người dùng chủ động huỷ: không chạy fallback nào khác.
             Err(CaptureError::Cancelled) => return Err(CaptureError::Cancelled),
             Err(portal_err) => {
                 let cli = tokio::task::spawn_blocking(move || {
+                    if let Some(h) = monitor_hint.filter(|h| h.width > 0 && h.height > 0) {
+                        let geom = format!("{},{} {}x{}", h.x, h.y, h.width, h.height);
+                        if let Ok(mut shot) =
+                            capture_via_cli_linux(&[("grim", &["-g", &geom, "{tmp}"])], scale_hint)
+                        {
+                            shot.origin_x = h.x;
+                            shot.origin_y = h.y;
+                            return Ok(shot);
+                        }
+                    }
                     capture_via_cli_linux(
                         &[
                             ("grim", &["{tmp}"]),
@@ -604,11 +760,11 @@ async fn capture_linux(scale_hint: f32) -> Result<CapturedScreen, CaptureError> 
                 .await
                 .map_err(|e| CaptureError::Failed(format!("luồng chụp CLI lỗi: {e}")))?;
                 match cli {
-                    Ok(captured) => return Ok(captured),
+                    Ok(captured) => return Ok(apply_hint(captured)),
                     Err(cli_err) => {
                         if linux_env_present("DISPLAY") {
                             let x11 = tokio::task::spawn_blocking(move || {
-                                capture_x11_blocking(scale_hint)
+                                capture_x11_blocking(scale_hint, monitor_hint)
                             })
                             .await
                             .map_err(|e| {
@@ -629,9 +785,10 @@ async fn capture_linux(scale_hint: f32) -> Result<CapturedScreen, CaptureError> 
     }
 
     // Nhánh X11 thuần (hoặc fallback khi Wayland nhưng không có DISPLAY).
-    let x11_result = tokio::task::spawn_blocking(move || capture_x11_blocking(scale_hint))
-        .await
-        .map_err(|e| CaptureError::Failed(format!("luồng X11 lỗi: {e}")))?;
+    let x11_result =
+        tokio::task::spawn_blocking(move || capture_x11_blocking(scale_hint, monitor_hint))
+            .await
+            .map_err(|e| CaptureError::Failed(format!("luồng X11 lỗi: {e}")))?;
     match x11_result {
         Ok(captured) => Ok(captured),
         Err(x11_err) => {
@@ -647,7 +804,7 @@ async fn capture_linux(scale_hint: f32) -> Result<CapturedScreen, CaptureError> 
             })
             .await
             .map_err(|e| CaptureError::Failed(format!("luồng chụp CLI lỗi: {e}")))?;
-            cli.map_err(|cli_err| match x11_err {
+            cli.map(apply_hint).map_err(|cli_err| match x11_err {
                 CaptureError::BackendUnavailable(_) => cli_err,
                 other => other,
             })
@@ -656,11 +813,15 @@ async fn capture_linux(scale_hint: f32) -> Result<CapturedScreen, CaptureError> 
 }
 
 // ---------------------------------------------------------------------------
-// Windows (GDI)
+// Windows (GDI — chụp đúng màn hình nơi con trỏ chuột / cửa sổ đang đứng)
 // ---------------------------------------------------------------------------
 
 #[cfg(target_os = "windows")]
-fn capture_windows_blocking(scale_hint: f32) -> Result<CapturedScreen, CaptureError> {
+fn capture_windows_blocking(
+    scale_hint: f32,
+    monitor_hint: Option<CaptureMonitorHint>,
+) -> Result<CapturedScreen, CaptureError> {
+    use windows_sys::Win32::Foundation::POINT;
     use windows_sys::Win32::Graphics::Gdi::*;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -696,10 +857,48 @@ fn capture_windows_blocking(scale_hint: f32) -> Result<CapturedScreen, CaptureEr
     }
 
     unsafe {
+        // Ưu tiên màn hình chứa con trỏ chuột (GetCursorPos -> MonitorFromPoint),
+        // fallback cửa sổ foreground rồi màn hình chính.
+        let mut pt = POINT { x: 0, y: 0 };
+        let hmon = if GetCursorPos(&mut pt) != 0 {
+            MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)
+        } else if let Some(h) = monitor_hint {
+            MonitorFromPoint(
+                POINT {
+                    x: h.x.saturating_add((h.width as i32) / 2),
+                    y: h.y.saturating_add((h.height as i32) / 2),
+                },
+                MONITOR_DEFAULTTONEAREST,
+            )
+        } else {
+            let fg = GetForegroundWindow();
+            if !fg.is_null() {
+                MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST)
+            } else {
+                MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY)
+            }
+        };
+
         let mut x = 0;
         let mut y = 0;
-        let mut w = GetSystemMetrics(SM_CXSCREEN);
-        let mut h = GetSystemMetrics(SM_CYSCREEN);
+        let mut w = 0;
+        let mut h = 0;
+        if !hmon.is_null() {
+            let mut mi: MONITORINFO = std::mem::zeroed();
+            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(hmon, &mut mi) != 0 {
+                x = mi.rcMonitor.left;
+                y = mi.rcMonitor.top;
+                w = mi.rcMonitor.right - mi.rcMonitor.left;
+                h = mi.rcMonitor.bottom - mi.rcMonitor.top;
+            }
+        }
+        if w <= 0 || h <= 0 {
+            x = 0;
+            y = 0;
+            w = GetSystemMetrics(SM_CXSCREEN);
+            h = GetSystemMetrics(SM_CYSCREEN);
+        }
         if w <= 0 || h <= 0 {
             x = GetSystemMetrics(SM_XVIRTUALSCREEN);
             y = GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -799,16 +998,36 @@ fn capture_windows_blocking(scale_hint: f32) -> Result<CapturedScreen, CaptureEr
 // ---------------------------------------------------------------------------
 
 #[cfg(target_os = "macos")]
-fn capture_macos_blocking(scale_hint: f32) -> Result<CapturedScreen, CaptureError> {
+fn capture_macos_blocking(
+    scale_hint: f32,
+    monitor_hint: Option<CaptureMonitorHint>,
+) -> Result<CapturedScreen, CaptureError> {
     let tmp = unique_temp_png("shot-mac");
     let _guard = TempPngGuard::new(tmp.clone());
     let tmp_str = tmp.to_string_lossy().into_owned();
-    let out = std::process::Command::new("/usr/sbin/screencapture")
-        .args(["-x", "-t", "png", &tmp_str])
+    let mut args: Vec<String> = vec!["-x".to_string()];
+    if let Some(h) = monitor_hint.filter(|h| h.width > 0 && h.height > 0) {
+        args.push("-R".to_string());
+        args.push(format!("{},{},{},{}", h.x, h.y, h.width, h.height));
+    }
+    args.push("-t".to_string());
+    args.push("png".to_string());
+    args.push(tmp_str.clone());
+    let mut out = std::process::Command::new("/usr/sbin/screencapture")
+        .args(&args)
         .stdin(std::process::Stdio::null())
         .output()
         .map_err(|e| CaptureError::BackendUnavailable(format!("chạy screencapture: {e}")))?;
-    let exists = std::fs::metadata(&tmp).is_ok_and(|m| m.is_file() && m.len() > 0);
+    let mut exists = std::fs::metadata(&tmp).is_ok_and(|m| m.is_file() && m.len() > 0);
+    if (!out.status.success() || !exists) && monitor_hint.is_some() {
+        let _ = std::fs::remove_file(&tmp);
+        out = std::process::Command::new("/usr/sbin/screencapture")
+            .args(["-x", "-t", "png", &tmp_str])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| CaptureError::BackendUnavailable(format!("chạy screencapture: {e}")))?;
+        exists = std::fs::metadata(&tmp).is_ok_and(|m| m.is_file() && m.len() > 0);
+    }
     if !out.status.success() || !exists {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         let low = stderr.to_ascii_lowercase();
@@ -828,7 +1047,12 @@ fn capture_macos_blocking(scale_hint: f32) -> Result<CapturedScreen, CaptureErro
             stderr
         }));
     }
-    decode_image_file(&tmp, scale_hint)
+    let mut captured = decode_image_file(&tmp, scale_hint)?;
+    if let Some(h) = monitor_hint.filter(|h| h.width > 0 && h.height > 0) {
+        captured.origin_x = h.x;
+        captured.origin_y = h.y;
+    }
+    Ok(captured)
 }
 
 #[cfg(test)]
