@@ -1591,6 +1591,92 @@ impl Db {
 
     /// Tìm `(msg_type, text, content)` của một tin nhắn theo `msg_id` hoặc `cli_msg_id`
     /// trong đúng hội thoại (dùng index O(log N) `idx_messages_msgid_only` / `idx_messages_climid_only`).
+    /// Quét nhanh các hội thoại đang có tin chưa đọc trong SQLite để khôi phục danh sách hội thoại
+    /// có nhắc tên mình (`mentions[].uid == my_uid` hoặc `-1` `@All` trong nhóm) sau khi khởi động lại.
+    pub fn unread_mention_thread_ids(
+        &self,
+        my_uid: &str,
+        unread_threads: &[(String, i64, bool)],
+    ) -> Vec<String> {
+        let uid = my_uid.trim();
+        if uid.is_empty() || unread_threads.is_empty() {
+            return Vec::new();
+        }
+        fn content_mentions_uid(content: &str, my_uid: &str, is_group: bool) -> bool {
+            let trimmed = content.trim();
+            if !trimmed.starts_with('{') || !trimmed.contains("mentions") {
+                return false;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+                return false;
+            };
+            let check_arr = |arr: &[Value]| -> bool {
+                arr.iter().any(|item| {
+                    let su = match item.get("uid") {
+                        Some(Value::String(s)) => s.trim().to_string(),
+                        Some(Value::Number(n)) => n.to_string(),
+                        _ => String::new(),
+                    };
+                    su == my_uid || (is_group && su == "-1")
+                })
+            };
+            if let Some(arr) = v.get("mentions").and_then(Value::as_array) {
+                if check_arr(arr) {
+                    return true;
+                }
+            }
+            if let Some(s) = v.get("mentions").and_then(Value::as_str) {
+                if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(s.trim()) {
+                    if check_arr(&arr) {
+                        return true;
+                    }
+                }
+            }
+            if let Some(pext) = v.get("propertyExt") {
+                if let Some(arr) = pext.get("mentions").and_then(Value::as_array) {
+                    if check_arr(arr) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+
+        self.with_read(|conn| {
+            let Ok(mut stmt) = conn.prepare(
+                "SELECT COALESCE(content, '')
+                 FROM messages
+                 WHERE thread_id = ?1
+                   AND direction != 'me'
+                   AND COALESCE(msg_type, '') != 'chat.undo'
+                 ORDER BY ts DESC, id DESC
+                 LIMIT ?2",
+            ) else {
+                return Vec::new();
+            };
+            let mut out = Vec::new();
+            for (tid, unread_cnt, is_group) in unread_threads {
+                if tid.trim().is_empty() || *unread_cnt <= 0 {
+                    continue;
+                }
+                let lim = (*unread_cnt).clamp(1, 50);
+                let Ok(rows) = stmt.query_map(rusqlite::params![tid, lim], |r| {
+                    r.get::<_, String>(0)
+                }) else {
+                    continue;
+                };
+                for c in rows.flatten() {
+                    if content_mentions_uid(&c, uid, *is_group) {
+                        out.push(tid.clone());
+                        break;
+                    }
+                }
+            }
+            out
+        })
+        .unwrap_or_default()
+    }
+
     pub fn find_message_raw_by_id(
         &self,
         thread_id: &str,
@@ -9200,9 +9286,9 @@ fn recall_messages_in_conn(conn: &rusqlite::Connection, ids: &[String]) -> usize
 /// Cập nhật lại `conversations.last_text / last_msg_type / last_ts / last_msg_id / last_cli_msg_id`
 /// dựa trên tin hợp lệ mới nhất còn lại trong `messages` (bỏ qua `chat.delete`, `trashed=1` VÀ `hidden=1` `[MED-01]`).
 fn refresh_conversation_last_in_conn(conn: &rusqlite::Connection, tid: &str) {
-    let latest: Option<(String, String, i64, String, String)> = conn
+    let latest: Option<(String, String, String, i64, String, String)> = conn
         .query_row(
-            "SELECT COALESCE(text, ''), COALESCE(msg_type, ''), ts,
+            "SELECT COALESCE(text, ''), COALESCE(msg_type, ''), COALESCE(content, ''), ts,
                     COALESCE(msg_id, ''), COALESCE(cli_msg_id, '')
              FROM messages
              WHERE thread_id = ?1
@@ -9215,15 +9301,23 @@ fn refresh_conversation_last_in_conn(conn: &rusqlite::Connection, tid: &str) {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
                     r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
                 ))
             },
         )
         .ok();
-    if let Some((text, msg_type, ts, msg_id, cli_msg_id)) = latest {
-        let label: String = text.chars().take(120).collect();
+    if let Some((text, msg_type, content, ts, msg_id, cli_msg_id)) = latest {
+        let is_link = msg_type == "chat.link"
+            || (msg_type == "chat.recommended"
+                && content.to_ascii_lowercase().contains("recommened.link"));
+        let label: String = if is_link {
+            "[Liên kết]".to_string()
+        } else {
+            text.chars().take(120).collect()
+        };
         let _ = conn.execute(
             "UPDATE conversations
              SET last_text = ?1,
@@ -9239,6 +9333,7 @@ fn refresh_conversation_last_in_conn(conn: &rusqlite::Connection, tid: &str) {
             "UPDATE conversations
              SET last_text = '',
                  last_msg_type = '',
+                 last_ts = 0,
                  last_msg_id = '',
                  last_cli_msg_id = ''
              WHERE id = ?1",
@@ -9381,6 +9476,19 @@ fn repair_synced_message_labels_in_conn(conn: &rusqlite::Connection) -> usize {
                WHERE m.thread_id = conversations.id
                  AND m.msg_type = 'chat.recommended'
                  AND m.text IN ('[Liên kết]', '[Danh thiếp]')
+                 AND m.ts = conversations.last_ts
+           )",
+        [],
+    );
+    let _ = conn.execute(
+        "UPDATE conversations
+         SET last_text = '[Liên kết]'
+         WHERE last_msg_type IN ('chat.recommended', 'chat.link')
+           AND last_text != '[Liên kết]'
+           AND EXISTS (
+               SELECT 1 FROM messages m
+               WHERE m.thread_id = conversations.id
+                 AND (m.msg_type = 'chat.link' OR (m.msg_type = 'chat.recommended' AND m.content LIKE '%recommened.link%'))
                  AND m.ts = conversations.last_ts
            )",
         [],

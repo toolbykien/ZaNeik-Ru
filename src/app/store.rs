@@ -122,6 +122,13 @@ pub struct AppStore {
     // --- Soạn tin & Đính kèm ---
     pub draft: String,
     pub pending_attachments: Vec<PendingAttachment>,
+    /// Thẻ xem trước liên kết độc lập tách biệt khỏi text thô trong ô soạn tin.
+    pub composer_link_preview: Option<ComposerLinkPreview>,
+    /// URL mà người dùng vừa chủ động bấm `✕` ẩn xem trước (tránh tự bật lại ngay khi vẫn gõ cùng URL).
+    pub dismissed_link_preview_url: Option<String>,
+    /// Danh sách `cli_id` / `msg_id` tin nhắn mà người dùng đã bấm `✕` tắt xem trước trước khi gửi
+    /// → bong bóng chat sẽ hiển thị link chữ thô thuần thay vì tự bung thẻ xem trước.
+    pub suppressed_link_preview_ids: HashSet<String>,
     pub composer_fmt_open: bool,
     pub composer_fmt: ComposerFmt,
     pub rich_styles_json: Option<Value>,
@@ -301,6 +308,9 @@ pub struct AppStore {
     pub notifs_state_loaded: bool,
     /// Các `thread_id` đang có tin chưa đọc nhắc tên mình (`@Tên` hoặc `@All`).
     pub unread_mentions: HashSet<String>,
+    /// Các hội thoại vừa bị xoá tin nhắn cần cho phép `load_threads_async` lùi `last_ts`/`last`
+    /// về tin gần nhất trước đó (bỏ qua guard đơn điệu `prev.last_ts > t.last_ts` đúng 1 nhịp).
+    pub pending_preview_rollback_tids: HashSet<String>,
     /// Các `thread_id` người dùng chủ động đánh dấu "Chưa đọc" trên thiết bị này.
     pub manual_unread_ids: HashSet<String>,
     pub saved_files: HashMap<String, String>,
@@ -451,6 +461,9 @@ impl AppStore {
             pin_matched_tids: HashSet::new(),
             draft: String::new(),
             pending_attachments: Vec::new(),
+            composer_link_preview: None,
+            dismissed_link_preview_url: None,
+            suppressed_link_preview_ids: HashSet::new(),
             composer_fmt_open: settings.composer_fmt.open,
             composer_fmt: ComposerFmt {
                 bold: settings.composer_fmt.bold,
@@ -616,6 +629,7 @@ impl AppStore {
             notifs_read_ids: HashSet::new(),
             notifs_state_loaded: false,
             unread_mentions: HashSet::new(),
+            pending_preview_rollback_tids: HashSet::new(),
             manual_unread_ids: HashSet::new(),
             saved_files: HashMap::new(),
             downloading_files: HashSet::new(),
@@ -1110,6 +1124,9 @@ impl AppStore {
 
         self.draft.clear();
         self.pending_attachments.clear();
+        self.composer_link_preview = None;
+        self.dismissed_link_preview_url = None;
+        self.suppressed_link_preview_ids.clear();
         self.composer_fmt_open = self.shell_settings.composer_fmt.open;
         self.composer_fmt = ComposerFmt {
             bold: self.shell_settings.composer_fmt.bold,
@@ -1210,6 +1227,7 @@ impl AppStore {
         self.notifs_read_ids.clear();
         self.notifs_state_loaded = false;
         self.unread_mentions.clear();
+        self.pending_preview_rollback_tids.clear();
         self.manual_unread_ids.clear();
         self.hidden_msgs_cache.clear();
         self.recalled_msgs.clear();
@@ -1256,9 +1274,11 @@ impl AppStore {
         self.threads.iter().find(|t| t.id == tid)
     }
 
-    /// Kiểm tra ô soạn tin hiện tại có nội dung soạn dở (chữ không rỗng hoặc ảnh/tệp dán sẵn) không.
+    /// Kiểm tra ô soạn tin hiện tại có nội dung soạn dở (chữ không rỗng, ảnh/tệp dán sẵn, hoặc thẻ link xem trước) không.
     pub fn has_active_composer_draft(&self) -> bool {
-        !self.draft.trim().is_empty() || !self.pending_attachments.is_empty()
+        !self.draft.trim().is_empty()
+            || !self.pending_attachments.is_empty()
+            || self.composer_link_preview.is_some()
     }
 
     /// Đồng bộ trạng thái soạn tin hiện tại vào `thread_drafts` cho hội thoại đang mở.
@@ -1288,6 +1308,7 @@ impl AppStore {
             ThreadDraft {
                 text: self.draft.clone(),
                 pending_attachments: self.pending_attachments.clone(),
+                link_preview: self.composer_link_preview.clone(),
                 composer_fmt: self.composer_fmt.clone(),
                 rich_styles_json: self.rich_styles_json.clone(),
                 reply_to: self.reply_to.clone(),
@@ -1315,6 +1336,7 @@ impl AppStore {
                     ThreadDraft {
                         text: self.draft.clone(),
                         pending_attachments: self.pending_attachments.clone(),
+                        link_preview: self.composer_link_preview.clone(),
                         composer_fmt: self.composer_fmt.clone(),
                         rich_styles_json: self.rich_styles_json.clone(),
                         reply_to: self.reply_to.clone(),
@@ -1329,6 +1351,8 @@ impl AppStore {
         if let Some(saved) = self.thread_drafts.get(new_tid).filter(|d| !d.is_empty()).cloned() {
             self.draft = saved.text;
             self.pending_attachments = saved.pending_attachments;
+            self.composer_link_preview = saved.link_preview;
+            self.dismissed_link_preview_url = None;
             self.composer_fmt = saved.composer_fmt;
             self.rich_styles_json = saved.rich_styles_json;
             self.reply_to = saved.reply_to;
@@ -1336,6 +1360,8 @@ impl AppStore {
             self.thread_drafts.remove(new_tid);
             self.draft.clear();
             self.pending_attachments.clear();
+            self.composer_link_preview = None;
+            self.dismissed_link_preview_url = None;
             self.composer_fmt.clear_content();
             self.rich_styles_json = None;
             self.reply_to = None;
@@ -1349,6 +1375,8 @@ impl AppStore {
         }
         self.draft.clear();
         self.pending_attachments.clear();
+        self.composer_link_preview = None;
+        self.dismissed_link_preview_url = None;
         self.composer_fmt.clear_content();
         self.rich_styles_json = None;
     }
@@ -1804,25 +1832,23 @@ pub fn text_mentions_me(text: &str, my_name: &str, is_group: bool) -> bool {
     false
 }
 
-/// Kiểm tra một tin nhắn đến có nhắc tên tài khoản hiện tại hay không
-/// (ưu tiên mảng `mentions` chuẩn Zalo theo `uid` / `"-1"` `@All`, fallback theo văn bản `@Tên`).
+/// Kiểm tra một tin nhắn đến có nhắc tên tài khoản hiện tại hay không:
+/// chỉ đối chiếu chính xác theo `mentions[].uid` (`my_uid` hoặc `"-1"` `@All` trong nhóm),
+/// không so khớp chuỗi tên hiển thị để tránh báo nhầm khi hai người trùng tên hoặc chuỗi email.
 pub fn message_mentions_me(
     m: &api::Message,
     my_uid: &str,
-    my_name: &str,
+    _my_name: &str,
     is_group: bool,
 ) -> bool {
     if m.mine || m.kind == "chat.undo" {
         return false;
     }
     let uid = my_uid.trim();
-    if m.mentions.iter().any(|sp| {
+    m.mentions.iter().any(|sp| {
         let su = sp.uid.trim();
         (!uid.is_empty() && su == uid) || (is_group && su == "-1")
-    }) {
-        return true;
-    }
-    text_mentions_me(&m.text, my_name, is_group)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2204,6 +2230,24 @@ mod draft_tests {
         };
         assert!(message_mentions_me(&msg_all, "1001", "Tâm", true));
         assert!(!message_mentions_me(&msg_all, "1001", "Tâm", false));
+
+        // Chỉ nhận diện theo `mentions[].uid` — không báo nhầm theo chuỗi tên hay email.
+        let same_name_other_uid = api::Message {
+            text: "@Nguyễn Quang Tâm trả lời nhé".into(),
+            mentions: vec![api::MentionSpan {
+                uid: "2002".into(),
+                pos: 0,
+                len: 17,
+            }],
+            ..Default::default()
+        };
+        assert!(!message_mentions_me(&same_name_other_uid, "1001", "Nguyễn Quang Tâm", true));
+
+        let plain_text_no_mentions = api::Message {
+            text: "@Nguyễn Quang Tâm mail@all.com".into(),
+            ..Default::default()
+        };
+        assert!(!message_mentions_me(&plain_text_no_mentions, "1001", "Nguyễn Quang Tâm", true));
 
         assert!(text_mentions_me("@Nguyễn Quang Tâm trả lời nhé", "Nguyễn Quang Tâm", true));
         assert!(!text_mentions_me("mail@all.com là email", "Tâm", true));

@@ -3366,7 +3366,14 @@ fn prepare_partition_batch(
             raw_text
         };
         let hint_oa = any_oa_msg || crate::chat::content_hints_oa(&mt, &content_json);
-        let label: String = text.chars().take(120).collect();
+        let is_link_msg = mt == "chat.link"
+            || (mt == "chat.recommended"
+                && content_json.to_ascii_lowercase().contains("recommened.link"));
+        let label: String = if is_link_msg {
+            "[Liên kết]".to_string()
+        } else {
+            text.chars().take(120).collect()
+        };
         let last_cid = if m.client_id > 0 {
             m.client_id.to_string()
         } else {
@@ -3650,6 +3657,37 @@ fn message_content(
                         && !d.eq_ignore_ascii_case("sendGroupCallMessage")
                 })
                 .or_else(|| Some("[Cuộc gọi]".to_string()));
+        }
+        let is_link_card = action_low == "recommened.link"
+            || action_low == "recommend.link"
+            || msg_type == "chat.link"
+            || (msg_type == "chat.recommended"
+                && o.get("href")
+                    .and_then(|x| x.as_str())
+                    .is_some_and(|s| !s.trim().is_empty()));
+        if is_link_card {
+            let desc_raw = o.get("description").and_then(|x| x.as_str()).unwrap_or("");
+            let media_title = o
+                .get("params")
+                .and_then(|p| match p {
+                    Value::Object(po) => po
+                        .get("mediaTitle")
+                        .and_then(|x| x.as_str())
+                        .map(str::to_string),
+                    Value::String(ps) => serde_json::from_str::<Value>(ps.trim())
+                        .ok()
+                        .and_then(|v| {
+                            v.get("mediaTitle")
+                                .and_then(|x| x.as_str())
+                                .map(str::to_string)
+                        }),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            return non_empty("title").filter(|t| {
+                !crate::chat::same_link_card_copy(t, &media_title)
+                    && !crate::chat::same_link_card_copy(t, desc_raw)
+            });
         }
         if is_rtf {
             non_empty("title").or_else(|| non_empty("description"))

@@ -2636,19 +2636,18 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                                 .len()
                                 .saturating_sub(api::THREAD_MSG_CACHE_MAX_LEN);
                             api::update_thread_msg_cache(&tid_sync, &s.messages[tail_start..]);
-                            if let Some(prev) = s
-                                .messages
-                                .iter()
-                                .rev()
-                                .find(|m| !m.hidden && m.kind != "chat.delete")
-                                .cloned()
-                            {
-                                let preview = api::preview_text(&prev);
-                                sync_thread_preview_in_store(s, &tid_sync, &preview, prev.ts);
-                            }
+                            chat_actions::rollback_thread_preview_after_delete_in_store(
+                                s, &tid_sync,
+                            );
+                        } else {
+                            s.pending_preview_rollback_tids.insert(tid_sync.clone());
                         }
                         cx.notify();
                     }
+                });
+            } else {
+                store.update(cx, |s, _| {
+                    s.pending_preview_rollback_tids.insert(tid.clone());
                 });
             }
             chat_actions::load_threads(store.clone(), cx);

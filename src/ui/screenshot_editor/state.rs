@@ -824,6 +824,24 @@ impl EditorState {
         ])
     }
 
+    /// Toạ độ pixel ảnh gốc của 1 trong 8 tay cầm (4 góc và tâm 4 cạnh) trên vùng chọn hiện tại
+    /// — dùng để neo kính lúp pixel chính xác vào điểm đang kéo chỉnh sửa vùng chọn.
+    pub fn handle_anchor_img(&self, handle: Handle) -> Option<(f32, f32)> {
+        let s = self.selection?.normalized();
+        let (x, y, x2, y2) = (s.x, s.y, s.x + s.w, s.y + s.h);
+        let (mx, my) = (x + s.w * 0.5, y + s.h * 0.5);
+        Some(match handle {
+            Handle::NW => (x, y),
+            Handle::N => (mx, y),
+            Handle::NE => (x2, y),
+            Handle::E => (x2, my),
+            Handle::SE => (x2, y2),
+            Handle::S => (mx, y2),
+            Handle::SW => (x, y2),
+            Handle::W => (x, my),
+        })
+    }
+
     /// Tay cầm tại điểm ảnh: ưu tiên 4 góc, sau đó bắt toàn bộ 4 mép của vùng chọn.
     pub fn hit_handle(&self, ix: f32, iy: f32, tol: f32) -> Option<Handle> {
         let s = self.selection?;

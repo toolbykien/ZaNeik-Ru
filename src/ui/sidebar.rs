@@ -62,7 +62,7 @@ pub fn preview_parts(last: &str) -> Option<(&'static str, &'static str)> {
         "[Vị trí]" => Some(("pin-map", "Vị trí")),
         "[Danh thiếp]" => Some(("users", "Danh thiếp")),
         "[Cuộc gọi]" => Some(("phone", "Cuộc gọi")),
-        "[Liên kết]" => Some(("link", "Liên kết")),
+        "[Liên kết]" | "[Link]" => Some(("link", "Link")),
         "[Tin nhắn mã hoá đầu cuối]" => Some(("lock", "Tin nhắn được mã hoá đầu cuối")),
         "[Tin nhắn]" => Some(("message", "Tin nhắn")),
         _ => None,
@@ -86,6 +86,9 @@ fn preview_icon_kind(key: &str) -> IconKind {
 }
 
 fn localize_preview(last: &str, lang: Lang) -> Option<&'static str> {
+    if matches!(last.trim(), "[Liên kết]" | "[Link]") {
+        return Some("[Link]");
+    }
     if !lang.is_en() {
         return None;
     }

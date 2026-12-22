@@ -31,6 +31,20 @@ pub struct PendingAttachment {
     pub is_image: bool,
 }
 
+/// Thẻ xem trước liên kết độc lập phía trên ô soạn tin (tách biệt với văn bản thô).
+/// Người dùng có thể xoá riêng thẻ xem trước (`✕`), xoá riêng link chữ thô, hoặc gửi kèm cả hai.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ComposerLinkPreview {
+    pub url: String,
+    pub title: String,
+    pub desc: String,
+    pub thumb: String,
+    pub thumb_w: u32,
+    pub thumb_h: u32,
+    pub host: String,
+    pub loading: bool,
+}
+
 /// Mục ảnh/video/tệp/link được mở hộp thoại Chuyển tiếp trực tiếp từ Info Panel hoặc Lightbox
 /// (kể cả khi tin nhắn gốc đã cuộn ra ngoài cửa sổ `s.messages` trong RAM).
 #[derive(Clone, Debug, PartialEq)]
@@ -84,6 +98,7 @@ pub struct LiquidBridgeCue {
 pub struct ThreadDraft {
     pub text: String,
     pub pending_attachments: Vec<PendingAttachment>,
+    pub link_preview: Option<ComposerLinkPreview>,
     pub composer_fmt: ComposerFmt,
     pub rich_styles_json: Option<Value>,
     pub reply_to: Option<api::Message>,
@@ -93,7 +108,9 @@ pub struct ThreadDraft {
 
 impl ThreadDraft {
     pub fn is_empty(&self) -> bool {
-        self.text.trim().is_empty() && self.pending_attachments.is_empty()
+        self.text.trim().is_empty()
+            && self.pending_attachments.is_empty()
+            && self.link_preview.is_none()
     }
 }
 

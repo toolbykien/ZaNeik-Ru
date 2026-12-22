@@ -1480,6 +1480,258 @@ impl AppCore {
         ))
     }
 
+    /// Gửi tin nhắn liên kết kèm thẻ xem trước (`POST {chat}/api/message/link` cho 1-1,
+    /// `POST {group}/api/group/sendlink` cho nhóm) để cả ZaNeik lẫn điện thoại người nhận
+    /// hiển thị đúng ảnh/tiêu đề/mô tả xem trước. Nếu máy chủ từ chối endpoint link,
+    /// tự động fallback gửi văn bản thường kèm URL để tin nhắn luôn đi thành công.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_link_with_id(
+        &self,
+        thread_id: &str,
+        url: &str,
+        title: &str,
+        desc: &str,
+        thumb: &str,
+        thumb_w: u32,
+        thumb_h: u32,
+        msg_text: &str,
+        client_id: i64,
+    ) -> Result<Value, String> {
+        let parts = self.session_parts()?;
+        if self.is_pending_text_cancelled(client_id) {
+            return Err("Tin nhắn đã bị huỷ".to_string());
+        }
+        let guard = self.session_guard_for_uid(parts.uid.clone());
+        let my_uid = parts.uid.clone();
+        let mut ctx: Context = parts.ctx;
+        ctx.api_type = PC_API_TYPE;
+        ctx.api_version = PC_API_VERSION;
+        let secret = parts.secret;
+        let cookies = parts.cookies;
+        let imei = ctx.imei.clone().unwrap_or_default();
+        let is_group = self.is_group(thread_id);
+
+        let clean_url = url.trim();
+        let host = url::Url::parse(clean_url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+            .unwrap_or_default();
+        let clean_title = if title.trim().is_empty() {
+            if host.is_empty() { clean_url } else { &host }
+        } else {
+            title.trim()
+        };
+        let clean_desc = desc.trim();
+        let clean_thumb = thumb.trim();
+        let clean_msg = msg_text.trim();
+
+        // Nếu ảnh thumbnail chưa nằm trên CDN Zalo (ví dụ `lookaside.fbsbx.com` của bài viết
+        // ảnh Facebook, `scontent.*.fbcdn.net`, hoặc nguồn ngoài): đưa lên CDN Zalo qua
+        // `photo_original/upload` (không gửi tin ảnh riêng) để máy đối phương luôn tải được ảnh.
+        let _ = (thumb_w, thumb_h);
+        let thumb_is_zalo_cdn = url::Url::parse(clean_thumb)
+            .ok()
+            .and_then(|u| u.host_str().map(crate::media::is_zalo_cdn_host))
+            .unwrap_or(false);
+        let mut final_thumb = clean_thumb.to_string();
+        if !clean_thumb.is_empty() && !thumb_is_zalo_cdn {
+            if let Ok(raw_img) = self.photo_raw(clean_thumb).await {
+                if let Ok((cdn_url, _, _)) =
+                    self.upload_link_thumb_bytes(thread_id, &raw_img).await
+                {
+                    final_thumb = cdn_url;
+                }
+            }
+        }
+
+        let media_obj = json!({
+            "type": 0,
+            "count": 1,
+            "mediaTitle": clean_title,
+            "artist": "",
+            "streamUrl": "",
+            "stream_icon": "",
+        });
+        let media_str = media_obj.to_string();
+
+        let build_link_payload = |msg_val: &str| -> Value {
+            if is_group {
+                json!({
+                    "grid": thread_id,
+                    "imei": imei,
+                    "msg": msg_val,
+                    "href": clean_url,
+                    "src": host,
+                    "title": clean_title,
+                    "desc": clean_desc,
+                    "thumb": final_thumb,
+                    "type": 2,
+                    "media": media_str,
+                    "ttl": 0,
+                    "clientId": client_id,
+                })
+            } else {
+                json!({
+                    "toId": thread_id,
+                    "mentionInfo": "",
+                    "msg": msg_val,
+                    "href": clean_url,
+                    "src": host,
+                    "title": clean_title,
+                    "desc": clean_desc,
+                    "thumb": final_thumb,
+                    "type": 2,
+                    "media": media_str,
+                    "ttl": 0,
+                    "clientId": client_id,
+                })
+            }
+        };
+
+        let (host_keys, fallback_host, path) = if is_group {
+            (
+                &["group"][..],
+                "https://tt-group-wpa.chat.zalo.me",
+                "/api/group/sendlink",
+            )
+        } else {
+            (
+                &["chat", "chat4"][..],
+                "https://tt-chat2-wpa.chat.zalo.me",
+                "/api/message/link",
+            )
+        };
+
+        let target_host = zalo_core::api::resolve_host(&self.service_map_value(), host_keys)
+            .unwrap_or_else(|| fallback_host.to_string());
+
+        let first_payload = build_link_payload(clean_msg);
+        let mut link_res = zalo_core::api::post_text(
+            &ctx,
+            &secret,
+            &target_host,
+            path,
+            &first_payload,
+            &cookies,
+            || self.check_session_guard(&guard) && !self.is_pending_text_cancelled(client_id),
+        )
+        .await;
+
+        let mut link_ok = match link_res {
+            Ok(ref inner) => check_zalo_ec(inner, "Gửi liên kết").is_ok(),
+            Err(_) => false,
+        };
+
+        // Nếu người dùng xoá hết text thô (msg == "") mà máy chủ yêu cầu `msg` khác rỗng,
+        // thử lại một lần với khoảng trắng `" "` để chỉ gửi thẻ preview mà không chèn URL/tiêu đề
+        // thành nội dung tin nhắn.
+        if !link_ok && clean_msg.is_empty() {
+            eprintln!(
+                "[send_link] {} với msg rỗng bị từ chối ({:?}), thử lại với msg=' '",
+                path, link_res
+            );
+            let retry_payload = build_link_payload(" ");
+            link_res = zalo_core::api::post_text(
+                &ctx,
+                &secret,
+                &target_host,
+                path,
+                &retry_payload,
+                &cookies,
+                || self.check_session_guard(&guard) && !self.is_pending_text_cancelled(client_id),
+            )
+            .await;
+            link_ok = match link_res {
+                Ok(ref inner) => check_zalo_ec(inner, "Gửi liên kết").is_ok(),
+                Err(_) => false,
+            };
+        }
+
+        if !link_ok {
+            eprintln!("[send_link] {} thất bại ({:?}), fallback text", path, link_res);
+        }
+
+        if let (true, Ok(inner)) = (link_ok, link_res) {
+            let sent_msg_id = inner
+                .get("data")
+                .and_then(|d| d.get("msgId"))
+                .or_else(|| inner.get("msgId"))
+                .map(|v| match v {
+                    Value::String(s) => s.clone(),
+                    Value::Number(n) => n.to_string(),
+                    _ => String::new(),
+                })
+                .unwrap_or_default();
+            let cli_str = client_id.to_string();
+            let params_json = json!({
+                "src": host,
+                "href": clean_url,
+                "mediaTitle": clean_title,
+                "artist": "",
+                "streamUrl": "",
+                "type": 0,
+            })
+            .to_string();
+            let content_json = json!({
+                "action": "recommened.link",
+                "href": clean_url,
+                "title": clean_msg,
+                "description": clean_desc,
+                "thumb": final_thumb,
+                "params": params_json,
+            })
+            .to_string();
+            let cached_text = clean_msg.to_string();
+            let sidebar_preview = "[Liên kết]".to_string();
+            if self.check_session_guard(&guard) {
+                self.db.cache_message_with_uid(
+                    thread_id,
+                    true,
+                    "",
+                    &my_uid,
+                    &cached_text,
+                    client_id,
+                    if sent_msg_id.is_empty() {
+                        None
+                    } else {
+                        Some(&sent_msg_id)
+                    },
+                    Some(&cli_str),
+                    "chat.recommended",
+                    &content_json,
+                );
+                self.db.update_conversation_last(
+                    thread_id,
+                    if is_group { "group" } else { "user" },
+                    &sidebar_preview,
+                    "chat.recommended",
+                    client_id,
+                    &sent_msg_id,
+                    &cli_str,
+                );
+            }
+            self.clear_typing(thread_id);
+            return Ok(json!({
+                "ok": true,
+                "msg": inner,
+                "clientId": client_id,
+                "msgId": sent_msg_id,
+            }));
+        }
+
+        // Fallback an toàn: nếu endpoint `/link` bị máy chủ từ chối, gửi văn bản kèm URL.
+        let fallback_text = if clean_msg.is_empty() {
+            clean_url.to_string()
+        } else if clean_msg.contains(clean_url) {
+            clean_msg.to_string()
+        } else {
+            format!("{clean_msg}\n{clean_url}")
+        };
+        self.send_text_with_id(thread_id, &fallback_text, client_id, None, None, None)
+            .await
+            .map(|(v, _)| v)
+    }
+
     /// Gửi tín hiệu "đang soạn tin" (typing indicator):
     /// - Nhóm: `POST {group}/api/group/typing` (11196) `{grid, imei}`
     /// - 1-1:  `POST {chat}/api/message/typing` (11144) `{toid, destType: 3, imei}`
@@ -2389,7 +2641,7 @@ impl AppCore {
             }
         }
 
-        let use_single_forward = matches!(single_type, 1 | 2 | 3 | 4 | 5);
+        let use_single_forward = matches!(single_type, 1 | 2 | 3 | 4 | 5 | 6);
         let mut last_resp = json!({"ok": true});
 
         if use_single_forward {
@@ -4150,11 +4402,31 @@ impl AppCore {
 
     /// Phân tích preview liên kết (`GET {file}/api/message/parselink`, 11285),
     /// có fallback lấy OpenGraph `<title>`/`og:title`/`og:description`/`og:image`
-    /// hoặc giải mã tên tệp cho link file trực tiếp nếu máy chủ Zalo không trả về tiêu đề.
+    /// hoặc giải mã tên tệp cho link file trực tiếp nếu máy chủ Zalo không trả về
+    /// tiêu đề/ảnh thật (ví dụ chỉ trả lại chính URL thô cho link Facebook/TikTok).
     pub async fn parse_link(&self, url: &str) -> Result<Value, String> {
         let clean_url = url.trim();
         if clean_url.is_empty() {
             return Err("thiếu link".to_string());
+        }
+        // Riêng Facebook (`facebook.com` / `fb.com` / `fb.watch`): máy chủ Zalo `parselink` thường bị
+        // tường đăng nhập chặn và trả về URL thô / ảnh icon xám giữ chỗ; lấy trực tiếp OpenGraph
+        // (qua crawler UA) cho tiêu đề, mô tả tiếng Việt và ảnh thumbnail chuẩn ngay lập tức.
+        let is_facebook_url = url::Url::parse(clean_url)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+            .is_some_and(|h| {
+                h == "facebook.com"
+                    || h.ends_with(".facebook.com")
+                    || h == "fb.com"
+                    || h.ends_with(".fb.com")
+                    || h == "fb.watch"
+                    || h.ends_with(".fb.watch")
+            });
+        if is_facebook_url {
+            if let Some(og) = self.fetch_link_og_fallback(clean_url).await {
+                return Ok(og);
+            }
         }
         let mut parsed_data: Option<Value> = None;
         if let Ok(parts) = self.session_parts() {
@@ -4174,22 +4446,69 @@ impl AppCore {
             .await
             {
                 let d = v.get("data").cloned().unwrap_or(v);
-                let has_title = d
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.trim().is_empty());
-                let has_desc = d
+                let title = d.get("title").and_then(Value::as_str).unwrap_or("");
+                let desc = d
                     .get("description")
                     .or_else(|| d.get("desc"))
                     .and_then(Value::as_str)
-                    .is_some_and(|s| !s.trim().is_empty());
-                if has_title || has_desc {
+                    .unwrap_or("");
+                let image = d
+                    .get("image")
+                    .or_else(|| d.get("thumb"))
+                    .or_else(|| d.get("thumbnail"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let has_real_title = is_meaningful_link_text(title, clean_url);
+                let has_real_desc = is_meaningful_link_text(desc, clean_url);
+                let has_real_image = !image.trim().is_empty() && !is_placeholder_link_thumb(image);
+                if (has_real_title || has_real_desc) && has_real_image {
                     return Ok(d);
                 }
                 parsed_data = Some(d);
             }
         }
         if let Some(og) = self.fetch_link_og_fallback(clean_url).await {
+            if let Some(mut base) = parsed_data {
+                // Giữ trường tốt đã có từ Zalo, lấp chỗ trống/placeholder bằng OpenGraph thật.
+                let base_title = base
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let base_desc = base
+                    .get("description")
+                    .or_else(|| base.get("desc"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let base_img = base
+                    .get("image")
+                    .or_else(|| base.get("thumb"))
+                    .or_else(|| base.get("thumbnail"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if let Some(obj) = base.as_object_mut() {
+                    if !is_meaningful_link_text(&base_title, clean_url) {
+                        if let Some(t) = og.get("title").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                            obj.insert("title".to_string(), Value::String(t.to_string()));
+                        }
+                    }
+                    if !is_meaningful_link_text(&base_desc, clean_url) {
+                        if let Some(ds) = og.get("description").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                            obj.insert("description".to_string(), Value::String(ds.to_string()));
+                            obj.insert("desc".to_string(), Value::String(ds.to_string()));
+                        }
+                    }
+                    if base_img.trim().is_empty() || is_placeholder_link_thumb(&base_img) {
+                        if let Some(im) = og.get("image").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                            obj.insert("image".to_string(), Value::String(im.to_string()));
+                            obj.insert("thumb".to_string(), Value::String(im.to_string()));
+                        }
+                    }
+                    return Ok(base);
+                }
+            }
             return Ok(og);
         }
         parsed_data.ok_or_else(|| "không lấy được thông tin liên kết".to_string())
@@ -4233,54 +4552,141 @@ impl AppCore {
                 }
             }
         }
-        let client = self.http_client().ok()?;
-        let resp = client
-            .get(url)
-            .timeout(std::time::Duration::from_secs(4))
-            .header(
-                reqwest::header::USER_AGENT,
-                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-            )
-            .header(reqwest::header::ACCEPT, "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1")
-            .send()
-            .await
+        static OG_CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+            std::sync::OnceLock::new();
+        let client = OG_CLIENT
+            .get_or_init(|| {
+                reqwest::Client::builder()
+                    .connect_timeout(std::time::Duration::from_secs(4))
+                    .timeout(std::time::Duration::from_secs(8))
+                    .redirect(reqwest::redirect::Policy::limited(8))
+                    .pool_idle_timeout(std::time::Duration::from_secs(15))
+                    .build()
+                    .map_err(|e| e.to_string())
+            })
+            .as_ref()
             .ok()?;
-        if !resp.status().is_success() {
-            return None;
+
+        let low_host = host.to_ascii_lowercase();
+        let prefer_crawler_ua = low_host.ends_with("facebook.com")
+            || low_host.ends_with("fb.com")
+            || low_host.ends_with("fb.watch")
+            || low_host.ends_with("instagram.com")
+            || low_host.ends_with("threads.net")
+            || low_host.ends_with("tiktok.com")
+            || low_host.ends_with("x.com")
+            || low_host.ends_with("twitter.com");
+        const CRAWLER_UA: &str =
+            "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)";
+        const BROWSER_UA: &str =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+        let ua_order = if prefer_crawler_ua {
+            [CRAWLER_UA, BROWSER_UA]
+        } else {
+            [BROWSER_UA, CRAWLER_UA]
+        };
+
+        for ua in ua_order {
+            let Ok(mut resp) = client
+                .get(url)
+                .header(reqwest::header::USER_AGENT, ua)
+                .header(
+                    reqwest::header::ACCEPT,
+                    "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
+                )
+                .header(reqwest::header::ACCEPT_LANGUAGE, "vi-VN,vi;q=0.9,en;q=0.8")
+                .send()
+                .await
+            else {
+                continue;
+            };
+            if !resp.status().is_success() {
+                continue;
+            }
+            let ctype = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !ctype.contains("text/html") && !ctype.contains("xhtml") {
+                continue;
+            }
+            // Chỉ đọc stream phần `<head>` (tối đa 128 KB) rồi dừng ngay thay vì tải cả trang ~1 MB.
+            let mut buf: Vec<u8> = Vec::with_capacity(32_768);
+            while buf.len() < 131_072 {
+                match resp.chunk().await {
+                    Ok(Some(chunk)) => {
+                        let remain = 131_072 - buf.len();
+                        let take = chunk.len().min(remain);
+                        buf.extend_from_slice(&chunk[..take]);
+                        if buf.windows(7).any(|w| w.eq_ignore_ascii_case(b"</head>")) {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            if buf.is_empty() {
+                continue;
+            }
+            let html = String::from_utf8_lossy(&buf);
+            let og_title = extract_html_meta(&html, "og:title")
+                .or_else(|| extract_html_meta(&html, "twitter:title"))
+                .or_else(|| extract_html_title_tag(&html))
+                .unwrap_or_default();
+            let og_desc = extract_html_meta(&html, "og:description")
+                .or_else(|| extract_html_meta(&html, "twitter:description"))
+                .or_else(|| extract_html_meta(&html, "description"))
+                .unwrap_or_default();
+            let og_img_raw = extract_html_meta(&html, "og:image")
+                .or_else(|| extract_html_meta(&html, "og:image:secure_url"))
+                .or_else(|| extract_html_meta(&html, "og:image:url"))
+                .or_else(|| extract_html_meta(&html, "twitter:image"))
+                .or_else(|| extract_html_meta(&html, "twitter:image:src"))
+                .unwrap_or_default();
+            // Nếu Facebook trả `lookaside.fbsbx.com` (thường gặp ở bài viết chỉ có ảnh `/share/p/`),
+            // kiểm tra redirect 1 bước bằng crawler UA để lấy URL `scontent.*.fbcdn.net` trực tiếp
+            // giúp cả ZaNeik lẫn điện thoại người nhận tải ảnh mượt mà.
+            let og_img = if og_img_raw.contains("lookaside.fbsbx.com") {
+                resolve_fb_lookaside_redirect(&og_img_raw)
+                    .await
+                    .unwrap_or(og_img_raw)
+            } else {
+                og_img_raw
+            };
+            let og_w: u32 = extract_html_meta(&html, "og:image:width")
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(0);
+            let og_h: u32 = extract_html_meta(&html, "og:image:height")
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(0);
+            let (og_title, og_desc) = if low_host == "facebook.com"
+                || low_host.ends_with(".facebook.com")
+                || low_host == "fb.com"
+                || low_host.ends_with(".fb.com")
+                || low_host == "fb.watch"
+                || low_host.ends_with(".fb.watch")
+            {
+                clean_facebook_og(og_title, og_desc)
+            } else {
+                (og_title, og_desc)
+            };
+            let has_title = is_meaningful_link_text(&og_title, url);
+            let has_desc = is_meaningful_link_text(&og_desc, url);
+            if has_title || has_desc || !og_img.is_empty() {
+                return Some(json!({
+                    "title": if has_title { og_title } else { String::new() },
+                    "description": if has_desc { og_desc } else { String::new() },
+                    "image": og_img,
+                    "width": og_w,
+                    "height": og_h,
+                    "host": host,
+                    "url": url,
+                }));
+            }
         }
-        let ctype = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if !ctype.contains("text/html") && !ctype.contains("xhtml") {
-            return None;
-        }
-        let bytes = resp.bytes().await.ok()?;
-        let cap = bytes.len().min(65_536);
-        let html = String::from_utf8_lossy(&bytes[..cap]);
-        let og_title = extract_html_meta(&html, "og:title")
-            .or_else(|| extract_html_meta(&html, "twitter:title"))
-            .or_else(|| extract_html_title_tag(&html))
-            .unwrap_or_default();
-        let og_desc = extract_html_meta(&html, "og:description")
-            .or_else(|| extract_html_meta(&html, "twitter:description"))
-            .or_else(|| extract_html_meta(&html, "description"))
-            .unwrap_or_default();
-        let og_img = extract_html_meta(&html, "og:image")
-            .or_else(|| extract_html_meta(&html, "twitter:image"))
-            .unwrap_or_default();
-        if og_title.is_empty() && og_desc.is_empty() {
-            return None;
-        }
-        Some(json!({
-            "title": og_title,
-            "description": og_desc,
-            "image": og_img,
-            "host": host,
-            "url": url,
-        }))
+        None
     }
 
     /// Đăng xuất phía máy chủ Zalo (`POST https://wpa.chat.zalo.me/api/v2/login/logOut`, 12743).
@@ -8432,6 +8838,25 @@ pub(crate) fn looks_like_raw_json(s: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// So sánh nội dung tin nhắn với tiêu đề / mô tả của thẻ link sau khi chuẩn hoá khoảng trắng
+/// (vì máy chủ Zalo thường gộp `\n\n` thành `" "` hoặc cắt ngắn kèm `...`), tránh hiển thị lặp
+/// mô tả/tiêu đề OpenGraph phía trên ảnh preview khi người dùng xoá link và gửi trống.
+pub(crate) fn same_link_card_copy(msg_txt: &str, card_txt: &str) -> bool {
+    let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let a = norm(msg_txt);
+    let b = norm(card_txt);
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    let a_stem = a.trim_end_matches("...").trim_end_matches('…').trim();
+    let b_stem = b.trim_end_matches("...").trim_end_matches('…').trim();
+    let min_chars = a_stem.chars().count().min(b_stem.chars().count());
+    min_chars >= 20 && (a_stem.starts_with(b_stem) || b_stem.starts_with(a_stem))
+}
+
 /// Rút text hiển thị từ `content` dạng object mà không để `"description": ""` che mất `"title"`
 /// hoặc ghi nhầm chuỗi JSON thô (`{"phone":...,"qrCodeUrl":...}`) vào cột `text`.
 pub(crate) fn object_content_text(o: &serde_json::Map<String, Value>, msg_type: &str) -> String {
@@ -8483,6 +8908,41 @@ pub(crate) fn object_content_text(o: &serde_json::Map<String, Value>, msg_type: 
                     && !d.eq_ignore_ascii_case("sendGroupCallMessage")
             })
             .unwrap_or_else(|| "[Cuộc gọi]".to_string());
+    }
+    let is_link_card = action_low == "recommened.link"
+        || action_low == "recommend.link"
+        || msg_type == "chat.link"
+        || (msg_type == "chat.recommended"
+            && o.get("href")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty()));
+    if is_link_card {
+        // Với thẻ link (`recommened.link`), `description` là mô tả OpenGraph của trang web,
+        // KHÔNG phải lời nhắn người dùng. Chỉ giữ `title` nếu khác với `mediaTitle` và `description`.
+        let desc_raw = o.get("description").and_then(Value::as_str).unwrap_or("");
+        let media_title = o
+            .get("params")
+            .and_then(|p| match p {
+                Value::Object(po) => po
+                    .get("mediaTitle")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                Value::String(ps) => serde_json::from_str::<Value>(ps.trim())
+                    .ok()
+                    .and_then(|v| {
+                        v.get("mediaTitle")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    }),
+                _ => None,
+            })
+            .unwrap_or_default();
+        if let Some(t) = non_empty("title") {
+            if !same_link_card_copy(&t, &media_title) && !same_link_card_copy(&t, desc_raw) {
+                return t;
+            }
+        }
+        return "[Liên kết]".to_string();
     }
     let found = if is_rtf {
         non_empty("title").or_else(|| non_empty("description"))
@@ -8613,6 +9073,85 @@ fn build_forward_payload(msg_type: &str, message: &Value) -> (&'static str, i64,
             .trim()
             .to_string()
     };
+
+    let action_low = sfield(&["action"]).to_ascii_lowercase();
+    let is_contact_card = matches!(kind.as_str(), "chat.contact" | "chat.vcard" | "6")
+        || action_low == "recommened.user"
+        || action_low == "recommend.user";
+    if is_contact_card {
+        let id_of = |v: &Value, keys: &[&str]| -> String {
+            for k in keys {
+                match v.get(*k) {
+                    Some(Value::String(s)) if !s.trim().is_empty() && s.trim() != "0" => {
+                        return s.trim().to_string();
+                    }
+                    Some(Value::Number(n)) if n.as_i64().unwrap_or(0) != 0 => {
+                        return n.to_string();
+                    }
+                    _ => {}
+                }
+            }
+            String::new()
+        };
+        let desc_v: Value = match message.get("description") {
+            Some(Value::String(s)) => serde_json::from_str(s.trim()).unwrap_or(Value::Null),
+            Some(v @ Value::Object(_)) => v.clone(),
+            _ => Value::Null,
+        };
+        let mut contact_uid = id_of(message, &["contactUid", "uid", "gUid"]);
+        if contact_uid.is_empty() {
+            contact_uid = id_of(&desc_v, &["contactUid", "uid", "gUid"]);
+        }
+        if contact_uid.is_empty() {
+            contact_uid = id_of(&params, &["contactUid", "uid", "gUid"]);
+        }
+        if contact_uid.is_empty() {
+            // Zalo lưu trực tiếp UID dạng chuỗi hoặc số trong `params` của thẻ danh thiếp.
+            match message.get("params") {
+                Some(Value::String(s)) => {
+                    let t = s.trim();
+                    if !t.is_empty() && t != "0" && !t.starts_with('{') {
+                        contact_uid = t.to_string();
+                    }
+                }
+                Some(Value::Number(n)) if n.as_i64().unwrap_or(0) != 0 => {
+                    contact_uid = n.to_string();
+                }
+                _ => {}
+            }
+        }
+        let qr_url = [
+            message.get("qrCodeUrl").and_then(Value::as_str),
+            desc_v.get("qrCodeUrl").and_then(Value::as_str),
+            params.get("qrCodeUrl").and_then(Value::as_str),
+            message.get("href").and_then(Value::as_str),
+            message.get("url").and_then(Value::as_str),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .map(clean_url)
+        .unwrap_or_default();
+        let phone_opt = [
+            desc_v.get("phone").and_then(Value::as_str),
+            params.get("phone").and_then(Value::as_str),
+            message.get("phone").and_then(Value::as_str),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(sanitize_contact_card_phone);
+        if !contact_uid.is_empty() || !qr_url.is_empty() {
+            let mut info = json!({
+                "contactUid": contact_uid,
+                "qrCodeUrl": qr_url,
+            });
+            if let Some(p) = phone_opt {
+                info["phone"] = json!(p);
+            }
+            return ("1", 6, info);
+        }
+    }
 
     match kind.as_str() {
         "chat.photo" | "chat.doodle" | "2" => {
@@ -10463,18 +11002,231 @@ fn urlencoding_decode_lossy(input: &str) -> String {
     String::from_utf8_lossy(&out).trim().to_string()
 }
 
+async fn resolve_fb_lookaside_redirect(url: &str) -> Option<String> {
+    static NO_REDIR_CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
+    let client = NO_REDIR_CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(4))
+                .timeout(std::time::Duration::from_secs(5))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .ok()?;
+    let resp = client
+        .get(url)
+        .header(
+            reqwest::header::USER_AGENT,
+            "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
+        )
+        .send()
+        .await
+        .ok()?;
+    if resp.status().is_redirection() {
+        if let Some(loc) = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+        {
+            let trimmed = loc.trim();
+            if trimmed.starts_with("https://") && !trimmed.contains("/login") {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn looks_like_fb_stats_segment(seg: &str) -> bool {
+    let low = seg.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return false;
+    }
+    let has_digit = low.chars().any(|c| c.is_ascii_digit());
+    if !has_digit {
+        return false;
+    }
+    let stat_keywords = [
+        "lượt xem",
+        "cảm xúc",
+        "lượt thích",
+        "bình luận",
+        "lượt chia sẻ",
+        "chia sẻ",
+        "views",
+        "view",
+        "reactions",
+        "reaction",
+        "likes",
+        "like",
+        "comments",
+        "comment",
+        "shares",
+        "share",
+    ];
+    stat_keywords.iter().any(|k| low.contains(k))
+}
+
+/// Làm sạch `og:title` / `og:description` của Facebook:
+/// loại bỏ đoạn thống kê lượt xem / cảm xúc / lượt thích (`"25K lượt xem · 175 cảm xúc | ..."`)
+/// và tách gọn `title` = tên người / tên page / tên nhóm, `desc` = tiêu đề & nội dung bài viết.
+fn clean_facebook_og(raw_title: String, raw_desc: String) -> (String, String) {
+    let clean_desc_piece = |s: &str| -> String {
+        let parts: Vec<&str> = s
+            .split('|')
+            .map(str::trim)
+            .filter(|p| !p.is_empty() && !looks_like_fb_stats_segment(p))
+            .collect();
+        parts.join(" | ")
+    };
+
+    let mut desc = clean_desc_piece(&raw_desc);
+    let mut parts: Vec<&str> = raw_title
+        .split('|')
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && !looks_like_fb_stats_segment(p))
+        .collect();
+
+    // Bỏ hậu tố thương hiệu `"Facebook"` ở cuối nếu đứng riêng thành 1 đoạn.
+    while parts
+        .last()
+        .is_some_and(|p| p.eq_ignore_ascii_case("facebook"))
+    {
+        parts.pop();
+    }
+
+    let title = match parts.len() {
+        0 => String::new(),
+        1 => parts[0].to_string(),
+        _ => {
+            // Định dạng chuẩn Facebook Reel/Post: `[nội dung bài viết, Tên Page/Người/Nhóm]`
+            // → lấy đoạn cuối làm `title` (tên người/page/nhóm) và giữ nội dung ở `desc`.
+            let author_or_page = parts.pop().unwrap_or_default();
+            let body = parts.join(" | ");
+            if desc.is_empty() && !body.is_empty() {
+                desc = body;
+            }
+            author_or_page.to_string()
+        }
+    };
+
+    // Nếu `desc` trùng hệt `title` thì bỏ trống để tránh lặp 2 dòng giống nhau.
+    if !title.is_empty() && desc.trim().eq_ignore_ascii_case(title.trim()) {
+        desc.clear();
+    }
+
+    (title, desc)
+}
+
+fn is_meaningful_link_text(text: &str, url: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let norm = |s: &str| {
+        s.trim()
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .trim_end_matches('/')
+            .to_ascii_lowercase()
+    };
+    let nt = norm(t);
+    let nu = norm(url);
+    if nt.is_empty() || nt == nu {
+        return false;
+    }
+    if t.starts_with("http://") || t.starts_with("https://") {
+        return false;
+    }
+    // Bỏ qua tiêu đề chung chung/tường đăng nhập (vd. Facebook trả "Facebook" hoặc "Đăng nhập Facebook").
+    if matches!(
+        nt.as_str(),
+        "facebook"
+            | "log in or sign up to view"
+            | "log into facebook"
+            | "log in to facebook"
+            | "đăng nhập facebook"
+            | "đăng nhập hoặc đăng ký để xem"
+            | "instagram"
+    ) {
+        return false;
+    }
+    if let Ok(parsed) = url::Url::parse(url) {
+        if let Some(host) = parsed.host_str() {
+            let h = host.to_ascii_lowercase();
+            let h_no_www = h.strip_prefix("www.").unwrap_or(&h);
+            if nt == h || nt == h_no_www {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn is_placeholder_link_thumb(thumb: &str) -> bool {
+    let low = thumb.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return true;
+    }
+    low.contains("default_thumb")
+        || low.contains("link_default")
+        || low.contains("link-default")
+        || low.contains("no_thumb")
+        || low.contains("placeholder")
+        || low.contains("stc-zaloprofile")
+        || low.contains("static.xx.fbcdn.net/rsrc.php")
+        || low.ends_with("/link.png")
+        || low.ends_with("/link.svg")
+}
+
 fn decode_basic_html_entities(raw: &str) -> String {
-    raw.replace("&quot;", "\"")
-        .replace("&#34;", "\"")
-        .replace("&apos;", "'")
-        .replace("&#39;", "'")
-        .replace("&#x27;", "'")
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&nbsp;", " ")
-        .trim()
-        .to_string()
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            if let Some(semi_rel) = raw[i + 1..].find(';') {
+                if semi_rel <= 12 {
+                    let entity = &raw[i + 1..i + 1 + semi_rel];
+                    let decoded = match entity {
+                        "quot" => Some("\"".to_string()),
+                        "apos" => Some("'".to_string()),
+                        "amp" => Some("&".to_string()),
+                        "lt" => Some("<".to_string()),
+                        "gt" => Some(">".to_string()),
+                        "nbsp" => Some(" ".to_string()),
+                        "middot" => Some("·".to_string()),
+                        "ndash" => Some("–".to_string()),
+                        "mdash" => Some("—".to_string()),
+                        _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                            u32::from_str_radix(&entity[2..], 16)
+                                .ok()
+                                .and_then(char::from_u32)
+                                .map(|c| c.to_string())
+                        }
+                        _ if entity.starts_with('#') => entity[1..]
+                            .parse::<u32>()
+                            .ok()
+                            .and_then(char::from_u32)
+                            .map(|c| c.to_string()),
+                        _ => None,
+                    };
+                    if let Some(s) = decoded {
+                        out.push_str(&s);
+                        i += semi_rel + 2;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out.trim().to_string()
 }
 
 fn extract_html_attr(tag: &str, attr_name: &str) -> Option<String> {
@@ -10533,6 +11285,45 @@ fn extract_html_title_tag(html: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn html_entities_and_meaningful_link_text_handle_facebook_og() {
+        let raw_title = "25K l&#x1b0;&#x1ee3;t xem &#xb7; &#x1f92f; Renekton &amp; Lolchess.gg";
+        assert_eq!(
+            decode_basic_html_entities(raw_title),
+            "25K lượt xem · 🤯 Renekton & Lolchess.gg"
+        );
+        assert_eq!(decode_basic_html_entities("a&#39;b&#34;c"), "a'b\"c");
+
+        let fb_url = "https://www.facebook.com/share/r/1JB2owk2KD/?mibextid=wwXIfr";
+        assert!(!is_meaningful_link_text("", fb_url));
+        assert!(!is_meaningful_link_text(fb_url, fb_url));
+        assert!(!is_meaningful_link_text("www.facebook.com", fb_url));
+        assert!(!is_meaningful_link_text("facebook.com", fb_url));
+        assert!(is_meaningful_link_text("Lolchess.gg", fb_url));
+
+        let html = r#"<meta property="og:title" content="Lolchess.gg" /><meta property="og:image" content="https://cdn.example/img.jpg?a=1&amp;b=2" />"#;
+        assert_eq!(extract_html_meta(html, "og:title").as_deref(), Some("Lolchess.gg"));
+        assert_eq!(
+            extract_html_meta(html, "og:image").as_deref(),
+            Some("https://cdn.example/img.jpg?a=1&b=2")
+        );
+
+        // Kiểm tra lọc sạch lượt xem / cảm xúc Facebook, giữ tên page + nội dung bài viết.
+        let (t1, d1) = clean_facebook_og(
+            "25K lượt xem · 175 cảm xúc | 🤯 Renekton to đến mức mỗi chân chiếm một ô cờ! | Lolchess.gg".into(),
+            "🤯 Renekton to đến mức mỗi chân chiếm một ô cờ!".into(),
+        );
+        assert_eq!(t1, "Lolchess.gg");
+        assert_eq!(d1, "🤯 Renekton to đến mức mỗi chân chiếm một ô cờ!");
+
+        let (t2, d2) = clean_facebook_og(
+            "1.2M views · 45K reactions | Hướng dẫn Rust GPUI | Cộng đồng Rust VN | Facebook".into(),
+            String::new(),
+        );
+        assert_eq!(t2, "Cộng đồng Rust VN");
+        assert_eq!(d2, "Hướng dẫn Rust GPUI");
+    }
 
     #[test]
     fn expand_alias_keys_adds_both_id_formats_without_overwriting() {

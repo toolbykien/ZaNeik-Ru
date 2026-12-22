@@ -2,7 +2,7 @@
 //! và Pillar C (OCR cục bộ). Engine thật được gắn ở các slice sau (S6/S8).
 
 use super::*;
-use super::hotkeys::format_combo_display;
+use super::hotkeys::{format_combo_display, hotkey_status_dot, hotkey_status_legend};
 
 impl SettingsModalView {
     pub(super) fn render_capture_ocr_tab(
@@ -126,7 +126,8 @@ impl SettingsModalView {
                 },
             ));
 
-        let shot_row = |label: &'static str, combo: &str| {
+        let statuses = &self.hotkey_statuses;
+        let shot_row = |field: &'static str, label: &'static str, combo: &str| {
             div()
                 .w_full()
                 .px(px(12.0))
@@ -147,18 +148,30 @@ impl SettingsModalView {
                 )
                 .child(
                     div()
-                        .px(px(6.5))
-                        .py(px(2.5))
-                        .rounded(px(5.0))
-                        .bg(pal.surface3)
-                        .border_1()
-                        .border_color(pal.border_strong)
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(pal.text)
-                        .whitespace_nowrap()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
                         .flex_shrink_0()
-                        .child(format_combo_display(combo, is_macos)),
+                        .child(hotkey_status_dot(
+                            "set-capture",
+                            field,
+                            statuses.get(field).copied(),
+                            lang,
+                        ))
+                        .child(
+                            div()
+                                .px(px(6.5))
+                                .py(px(2.5))
+                                .rounded(px(5.0))
+                                .bg(pal.surface3)
+                                .border_1()
+                                .border_color(pal.border_strong)
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.text)
+                                .whitespace_nowrap()
+                                .child(format_combo_display(combo, is_macos)),
+                        ),
                 )
                 .into_any_element()
         };
@@ -227,6 +240,7 @@ impl SettingsModalView {
                     .flex()
                     .flex_col()
                     .child(shot_row(
+                        "screenshot_with_zaneik",
                         t(lang, "Chụp kèm ZaNeik", "Capture with ZaNeik"),
                         &cfg.hotkeys.screenshot_with_zaneik,
                     ))
@@ -236,11 +250,13 @@ impl SettingsModalView {
                             .border_t_1()
                             .border_color(pal.line_soft)
                             .child(shot_row(
+                                "screenshot_hide_zaneik",
                                 t(lang, "Chụp ẩn ZaNeik", "Capture hiding ZaNeik"),
                                 &cfg.hotkeys.screenshot_hide_zaneik,
                             )),
                     ),
-            );
+            )
+            .child(hotkey_status_legend(lang, pal));
 
         let left_col = div()
             .flex_1()

@@ -892,6 +892,8 @@ impl ComposerView {
 
                     // Gợi ý sticker tự động theo cụm từ mới / emoji (vẫn bật khi đang mở tab Emoji!).
                     this.refresh_sticker_suggestions(&val, picker_open && pick_tab != 1, cx);
+                    // Tự động nhận diện URL vừa dán/gõ để dựng thẻ xem trước độc lập phía trên ô soạn tin.
+                    chat_actions::detect_composer_link_preview(store_in.clone(), &val, cx);
                     cx.notify();
                 }
                 InputEvent::PressEnter { secondary, shift } => {
@@ -1587,6 +1589,145 @@ impl ComposerView {
                             s.reply_to = None;
                             cx.notify();
                         });
+                        this.focus_draft(window, cx);
+                    }))
+                    .child(icon(IconKind::Close, 14.0, pal.muted)),
+            )
+            .into_any_element()
+    }
+
+    fn render_link_preview_bar(
+        &self,
+        lp: &crate::app::types::ComposerLinkPreview,
+        lang: Lang,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let host_label = if lp.host.is_empty() {
+            lp.url.clone()
+        } else {
+            lp.host.clone()
+        };
+        let title_text = if lp.loading {
+            t(lang, "Đang tải xem trước liên kết…", "Loading link preview…").to_string()
+        } else if lp.title.trim().is_empty() {
+            host_label.clone()
+        } else {
+            lp.title.clone()
+        };
+        let desc_text = if lp.loading {
+            lp.url.clone()
+        } else if lp.desc.chars().count() > 118 {
+            let cut: String = lp.desc.chars().take(117).collect();
+            format!("{}…", cut.trim_end())
+        } else {
+            lp.desc.clone()
+        };
+
+        let thumb_el: AnyElement = if !lp.thumb.is_empty() {
+            div()
+                .size(px(62.0))
+                .rounded(px(9.0))
+                .overflow_hidden()
+                .flex_shrink_0()
+                .bg(pal.surface2)
+                .border_1()
+                .border_color(pal.line_soft)
+                .child(crate::ui::common::render_async_img(
+                    &self.store,
+                    &lp.thumb,
+                    160,
+                    160,
+                    62.0,
+                    62.0,
+                    9.0,
+                    pal,
+                    cx,
+                ))
+                .into_any_element()
+        } else {
+            div()
+                .size(px(62.0))
+                .rounded(px(9.0))
+                .flex_shrink_0()
+                .bg(pal.surface2)
+                .border_1()
+                .border_color(pal.line_soft)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon(IconKind::ExternalLink, 20.0, pal.accent_fg))
+                .into_any_element()
+        };
+
+        let mut text_col = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(icon(IconKind::ExternalLink, 11.0, pal.accent_fg))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(pal.muted)
+                            .truncate()
+                            .child(host_label),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(pal.text)
+                    .truncate()
+                    .child(title_text),
+            );
+        if !desc_text.is_empty() {
+            text_col = text_col.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(pal.muted)
+                    .line_height(px(16.0))
+                    .truncate()
+                    .child(desc_text),
+            );
+        }
+
+        div()
+            .id("composer-link-preview-bar")
+            .w_full()
+            .flex()
+            .items_start()
+            .gap(px(10.0))
+            .px(px(10.0))
+            .py(px(8.0))
+            .rounded(px(12.0))
+            .bg(pal.panel2)
+            .border_1()
+            .border_color(pal.border)
+            .child(thumb_el)
+            .child(text_col)
+            .child(
+                div()
+                    .id("composer-link-preview-cancel")
+                    .size(px(26.0))
+                    .rounded(px(7.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(pal.surface3))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        chat_actions::dismiss_composer_link_preview(this.store.clone(), cx);
                         this.focus_draft(window, cx);
                     }))
                     .child(icon(IconKind::Close, 14.0, pal.muted)),
@@ -3202,6 +3343,7 @@ impl Render for ComposerView {
             theme_name,
             draft,
             pending_att,
+            link_preview,
             picker_open,
             pick_tab,
             fmt_open,
@@ -3221,6 +3363,7 @@ impl Render for ComposerView {
                 s.shell_settings.theme.clone(),
                 s.draft.clone(),
                 s.pending_attachments.clone(),
+                s.composer_link_preview.clone(),
                 s.sticker_open,
                 s.pick_tab,
                 s.composer_fmt_open,
@@ -3278,7 +3421,8 @@ impl Render for ComposerView {
                 )
                 .into_any_element();
         }
-        let can_send = !draft.trim().is_empty() || !pending_att.is_empty();
+        let can_send =
+            !draft.trim().is_empty() || !pending_att.is_empty() || link_preview.is_some();
 
         let mention_aliases = self.store.read(cx).user_aliases.clone();
         let mention_ctx =
@@ -3411,6 +3555,11 @@ impl Render for ComposerView {
         // Thanh trả lời tin nhắn (`reply_to`).
         if let Some(ref reply) = reply_to {
             root = root.child(self.render_reply_bar(reply, lang, pal, cx));
+        }
+
+        // Thanh xem trước liên kết độc lập phía trên ô soạn tin (`composer_link_preview`).
+        if let Some(ref lp) = link_preview {
+            root = root.child(self.render_link_preview_bar(lp, lang, pal, cx));
         }
 
         // Thanh xem trước ảnh / tệp chờ gửi (`pending_attachments`).
@@ -3574,6 +3723,11 @@ impl Render for ComposerView {
                         let _ = view_paste.update(cx, |this, _| {
                             this.suppress_change = true;
                         });
+                        chat_actions::detect_composer_link_preview(
+                            store_paste.clone(),
+                            &new_text,
+                            cx,
+                        );
                         input_paste.update(cx, |inp, cx| {
                             inp.set_value(new_text, window, cx);
                             let safe_off = cursor_off.min(inp.text().len());

@@ -2,7 +2,85 @@
 //! parser tổ hợp phím từ keystroke và giao diện tab + Live Key Recorder.
 
 use super::*;
+use crate::system::global_hotkey::HotkeyStatus;
 use crate::system::window_state::HotkeyPrefs;
+
+/// Chấm tròn chỉ báo trạng thái khả dụng phím tắt kiểu ShareX (xanh / đỏ / vàng) kèm tooltip chú thích.
+pub(super) fn hotkey_status_dot(
+    id_prefix: &str,
+    field: &str,
+    status: Option<HotkeyStatus>,
+    lang: Lang,
+) -> AnyElement {
+    let st = status.unwrap_or(HotkeyStatus::LocalOnly);
+    let (color, tip) = match st {
+        HotkeyStatus::Available => (
+            gpui::rgb(0x22c55e),
+            t(
+                lang,
+                "Sẵn sàng — tổ hợp phím chưa bị ứng dụng khác chiếm",
+                "Available — shortcut is ready and not occupied by another app",
+            ),
+        ),
+        HotkeyStatus::Occupied => (
+            gpui::rgb(0xef4444),
+            t(
+                lang,
+                "Đang bị ứng dụng khác chiếm trên hệ thống (vd Zalo PC)",
+                "Occupied by another app on the system (e.g. Zalo PC)",
+            ),
+        ),
+        HotkeyStatus::LocalOnly => (
+            gpui::rgb(0xf59e0b),
+            t(
+                lang,
+                "Chỉ dùng trong ứng dụng hoặc chưa thể thăm dò toàn cục trên nền tảng này",
+                "In-app only or global probe unavailable on this platform",
+            ),
+        ),
+    };
+    div()
+        .id(SharedString::from(format!("{id_prefix}-status-{field}")))
+        .size(px(14.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+        .child(div().size(px(8.0)).rounded_full().bg(color))
+        .into_any_element()
+}
+
+/// Dòng chú thích ngắn gọn 3 màu trạng thái phím tắt kiểu ShareX.
+pub(super) fn hotkey_status_legend(lang: Lang, pal: Palette) -> AnyElement {
+    let item = |color: gpui::Rgba, label: &'static str| {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .child(div().size(px(7.0)).rounded_full().bg(color))
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(pal.muted)
+                    .whitespace_nowrap()
+                    .child(label),
+            )
+    };
+    div()
+        .w_full()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(12.0))
+        .child(item(gpui::rgb(0x22c55e), t(lang, "Sẵn sàng", "Available")))
+        .child(item(
+            gpui::rgb(0xef4444),
+            t(lang, "Bị ứng dụng khác chiếm", "Occupied by another app"),
+        ))
+        .child(item(gpui::rgb(0xf59e0b), t(lang, "Nội bộ / không thăm dò", "In-app / unprobed")))
+        .into_any_element()
+}
 
 /// Nhóm hành động phím tắt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -282,6 +360,7 @@ fn group_card(
     cfg: &window_state::ShellSettings,
     pal: Palette,
     recording: Option<HotkeyAction>,
+    statuses: &std::collections::HashMap<String, HotkeyStatus>,
     store: &Entity<AppStore>,
     cx: &mut Context<SettingsModalView>,
 ) -> AnyElement {
@@ -392,6 +471,12 @@ fn group_card(
                             .child(action.desc(lang)),
                     ),
             )
+            .child(hotkey_status_dot(
+                "set-hotkey",
+                field,
+                statuses.get(field).copied(),
+                lang,
+            ))
             .child(pill);
         if is_recording && action.group() == HotkeyGroup::Screenshot {
             row = row.child(
@@ -537,7 +622,33 @@ impl SettingsModalView {
             Some(window),
             cx,
         );
+        self.refresh_hotkey_statuses(150, cx);
         cx.notify();
+    }
+
+    pub(super) fn refresh_hotkey_statuses(&mut self, delay_ms: u64, cx: &mut Context<Self>) {
+        let prefs = self.store.read(cx).shell_settings.hotkeys.clone();
+        cx.spawn(async move |weak, cx| {
+            if delay_ms > 0 {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(delay_ms))
+                    .await;
+            }
+            let res = crate::app::spawn_bg(async move {
+                tokio::task::spawn_blocking(move || {
+                    crate::system::global_hotkey::probe_all_hotkeys(&prefs)
+                })
+                .await
+                .unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default();
+            let _ = weak.update(cx, |this, cx| {
+                this.hotkey_statuses = res;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn is_recording_hotkey(&self) -> bool {
@@ -577,6 +688,7 @@ impl SettingsModalView {
             Some(window),
             cx,
         );
+        self.refresh_hotkey_statuses(150, cx);
         cx.notify();
     }
 
@@ -776,6 +888,7 @@ impl SettingsModalView {
                             Some(window),
                             cx,
                         );
+                        this.refresh_hotkey_statuses(150, cx);
                     }))
                     .child(icon(IconKind::RotateCw, 12.5, pal.muted))
                     .child(t(lang, "Khôi phục mặc định", "Restore defaults")),
@@ -791,6 +904,7 @@ impl SettingsModalView {
             cfg,
             pal,
             recording,
+            &self.hotkey_statuses,
             &self.store,
             cx,
         );
@@ -801,6 +915,7 @@ impl SettingsModalView {
             cfg,
             pal,
             recording,
+            &self.hotkey_statuses,
             &self.store,
             cx,
         );
@@ -811,11 +926,18 @@ impl SettingsModalView {
             cfg,
             pal,
             recording,
+            &self.hotkey_statuses,
             &self.store,
             cx,
         );
 
-        let mut outer = div().w_full().flex().flex_col().gap(px(10.0)).child(header);
+        let mut outer = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(header)
+            .child(hotkey_status_legend(lang, pal));
         if is_wide {
             let mut right_col = div()
                 .flex_1()

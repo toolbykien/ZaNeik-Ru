@@ -1153,7 +1153,13 @@ impl ScreenshotEditorView {
         let shift = ev.modifiers.shift;
 
         let Some(drag) = self.drag.clone() else {
-            if let Some(old_c) = prev_cursor {
+            let show_loupe_pref = self.store.read(cx).shell_settings.screenshot_show_loupe;
+            let need_loupe_repaint = show_loupe_pref
+                && self.state.editing_text_id.is_none()
+                && (self.state.tool == DrawTool::Select || self.state.selection.is_none());
+            if need_loupe_repaint {
+                cx.notify();
+            } else if let Some(old_c) = prev_cursor {
                 let new_c =
                     self.resolve_cursor(vp_w, vp_h, self.store.read(cx).shell_settings.ocr_enabled);
                 if new_c != old_c {
@@ -1894,20 +1900,36 @@ impl Render for ScreenshotEditorView {
             }
         }
 
-        // Kính lúp pixel theo con trỏ (tôn trọng cài đặt `screenshot_show_loupe`,
-        // ẩn khi đang sửa chữ/đang kéo nét vẽ/hover toolbar).
+        // Kính lúp pixel:
+        // - Khi ở công cụ Chọn/Di chuyển (`DrawTool::Select`), kính lúp luôn hiển thị theo con trỏ
+        //   (kể cả lúc di chuyển vùng chọn / tạo vùng chọn, trừ lúc sửa chữ hoặc kéo thanh công cụ).
+        // - Khi kéo 4 góc hoặc tâm 4 cạnh (`Drag::Resize`), kính lúp luôn hiện và neo chính xác
+        //   vào toạ độ pixel của điểm tay cầm đó trên vùng chọn.
+        let is_select_tool = self.state.tool == DrawTool::Select;
+        let active_resize_handle = match self.drag {
+            Some(Drag::Resize { handle, .. }) => Some(handle),
+            _ => None,
+        };
+        let loupe_anchor_img = active_resize_handle
+            .and_then(|h| self.state.handle_anchor_img(h))
+            .unwrap_or(self.state.cursor_img);
+        let in_toolbar = self
+            .hover_log
+            .map(|lp| self.point_in_toolbar_rects(lp, vp_w, vp_h, ocr_enabled))
+            .unwrap_or(false);
         let show_loupe = show_loupe_pref
             && self.state.editing_text_id.is_none()
             && self.hover_log.is_some()
-            && matches!(self.drag, None | Some(Drag::CreateSelection { .. }))
-            && !self
-                .hover_log
-                .map(|lp| self.point_in_toolbar_rects(lp, vp_w, vp_h, ocr_enabled))
-                .unwrap_or(false);
+            && !matches!(self.drag, Some(Drag::MoveToolbar { .. }))
+            && (active_resize_handle.is_some()
+                || (is_select_tool && (!in_toolbar || self.drag.is_some()))
+                || (matches!(self.drag, None | Some(Drag::CreateSelection { .. }))
+                    && !in_toolbar));
         if show_loupe {
             if let Some(el) = canvas::build_loupe(
                 &self.state,
                 &self.session.screen.rgba,
+                loupe_anchor_img,
                 vp_w,
                 vp_h,
                 pal,
