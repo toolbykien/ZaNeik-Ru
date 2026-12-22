@@ -547,7 +547,7 @@ fn capture_x11_blocking(
     monitor_hint: Option<CaptureMonitorHint>,
 ) -> Result<CapturedScreen, CaptureError> {
     use x11rb::connection::Connection as _;
-    use x11rb::protocol::randr::ConnectionExt as RandrExt;
+    use x11rb::protocol::randr::ConnectionExt as _;
     use x11rb::protocol::xproto::{ConnectionExt as _, ImageFormat, ImageOrder};
 
     let (conn, screen_num) = x11rb::connect(None)
