@@ -680,17 +680,18 @@ mod linux_impl {
                                             let mask = x11_mod_mask(&parsed);
                                             let mut ok = true;
                                             for &ex in &extra_masks {
-                                                if !matches!(
-                                                    conn.grab_key(
+                                                let grabbed_ok = conn
+                                                    .grab_key(
                                                         false,
                                                         root,
                                                         ModMask::from(mask | ex),
                                                         kc,
                                                         GrabMode::ASYNC,
                                                         GrabMode::ASYNC,
-                                                    ),
-                                                    Ok(cookie) if cookie.check().is_ok()
-                                                ) {
+                                                    )
+                                                    .ok()
+                                                    .is_some_and(|cookie| cookie.check().is_ok());
+                                                if !grabbed_ok {
                                                     ok = false;
                                                 }
                                             }
@@ -765,17 +766,17 @@ mod linux_impl {
             return super::HotkeyStatus::LocalOnly;
         };
         let mask = x11_mod_mask(&parsed);
-        let ok = matches!(
-            conn.grab_key(
+        let ok = conn
+            .grab_key(
                 false,
                 root,
                 ModMask::from(mask),
                 kc,
                 GrabMode::ASYNC,
                 GrabMode::ASYNC,
-            ),
-            Ok(cookie) if cookie.check().is_ok()
-        );
+            )
+            .ok()
+            .is_some_and(|cookie| cookie.check().is_ok());
         if ok {
             let _ = conn.ungrab_key(kc, root, ModMask::from(mask));
             let _ = conn.flush();
