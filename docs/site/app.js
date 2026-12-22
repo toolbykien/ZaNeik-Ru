@@ -251,7 +251,7 @@
               <div class="call-mock-ide">
                 <div class="call-ide-bar">
                   <span class="ide-dots"><i></i><i></i><i></i></span>
-                  <span class="ide-tab">ZaNeik — Kiến trúc GPUI &amp; v2.4.6</span>
+                  <span class="ide-tab">ZaNeik — Kiến trúc GPUI &amp; <span data-latest-version>v2.4.6</span></span>
                 </div>
                 <div class="call-ide-body">
                   <div class="call-ide-code">
@@ -573,6 +573,7 @@
     if (badgeEl) badgeEl.textContent = item.badge;
     if (stageEl) stageEl.innerHTML = item.html;
     if (descEl) descEl.textContent = item.desc;
+    syncVersionBadges();
   }
 
   document.querySelectorAll("[data-call-tab]").forEach((btn) => {
@@ -1136,6 +1137,7 @@
     if (badgeEl) badgeEl.textContent = item.badge;
     if (stageEl) stageEl.innerHTML = item.html;
     if (descEl) descEl.textContent = item.desc;
+    syncVersionBadges();
   }
 
   document.querySelectorAll("[data-gal-tab]").forEach((btn) => {
@@ -1286,6 +1288,9 @@
     const navPill = document.getElementById("navVersionPill");
     const metaText = document.getElementById("releaseMetaText");
     if (navPill) navPill.textContent = releaseVersion;
+    document.querySelectorAll("[data-latest-version]").forEach((el) => {
+      el.textContent = releaseVersion;
+    });
     if (metaText) {
       metaText.textContent = `Phiên bản mới nhất ${releaseVersion} trên GitHub Releases.`;
     }
