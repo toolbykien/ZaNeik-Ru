@@ -10,7 +10,7 @@ exclude = [
 
 [package]
 name = "zaneik"
-version = "2.4.8"
+version = "2.4.9"
 edition = "2021"
 description = "ZaNeik - native desktop client for Zalo"
 license = "GPL-3.0-only"
