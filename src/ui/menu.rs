@@ -169,7 +169,7 @@ pub struct MediaMenu {
 }
 
 /// Mục menu chuột phải tin nhắn:
-/// - Giữ `forward` (Chuyển tiếp) ngay menu chính để không phụ thuộc nút hover nổi.
+/// - Giữ `reply` (Trả lời) và `forward` (Chuyển tiếp) ngay menu chính để không phụ thuộc nút hover nổi.
 /// - Đưa `hidemsg` (Ẩn tin nhắn — thao tác dùng thường xuyên) xuống đáy menu chính;
 ///   đẩy `delete` (Xóa chỉ ở phía tôi) vào submenu "Tuỳ chọn khác" để tránh bấm nhầm.
 pub fn menu_items(ctx: &MenuCtx) -> Vec<&'static str> {
@@ -180,7 +180,11 @@ pub fn menu_items(ctx: &MenuCtx) -> Vec<&'static str> {
         }
         return out;
     }
-    let mut out = vec!["copy"];
+    let mut out = Vec::new();
+    if !ctx.oa {
+        out.push("reply");
+    }
+    out.push("copy");
     if !ctx.oa {
         out.push("forward");
     }
@@ -3599,18 +3603,17 @@ mod tests {
             ..Default::default()
         };
         let items = menu_items(&ctx);
-        for req in ["copy", "forward", "select", "detail", "more", "hidemsg"] {
+        for req in ["reply", "copy", "forward", "select", "detail", "more", "hidemsg"] {
             assert!(items.contains(&req), "missing {req}");
         }
+        assert_eq!(items.first().copied(), Some("reply"));
         assert_eq!(items.last().copied(), Some("hidemsg"));
         assert!(!items.contains(&"delete"), "delete moved to more submenu");
         // Menu chính gọn: open/copylink/pin/star/viewreact chuyển vào submenu "Tuỳ chọn khác".
         for moved in ["open", "copylink", "pin", "star", "viewreact"] {
             assert!(!items.contains(&moved), "{moved} should move to more submenu");
         }
-        for dedup in ["reply", "react"] {
-            assert!(!items.contains(&dedup), "should not duplicate {dedup}");
-        }
+        assert!(!items.contains(&"react"), "should not duplicate react");
         let more = more_items(&ctx);
         assert!(more.contains(&"pin"));
         assert!(more.contains(&"star"));
@@ -3628,6 +3631,7 @@ mod tests {
         };
         assert!(!menu_items(&oa_ctx).contains(&"pin"));
         assert!(!more_items(&oa_ctx).contains(&"pin"));
+        assert!(!menu_items(&oa_ctx).contains(&"reply"));
         assert!(!menu_items(&oa_ctx).contains(&"forward"));
         assert!(menu_items(&oa_ctx).contains(&"hidemsg"));
         assert!(more_items(&oa_ctx).contains(&"delete"));
