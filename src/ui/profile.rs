@@ -232,7 +232,13 @@ pub fn extract_links(messages: &[api::Message], cap: usize) -> Vec<LinkItem> {
                 | "chat.photo"
                 | "chat.video.msg"
                 | "share.file"
-        ) {
+                | "chat.contact"
+                | "chat.vcard"
+                | "6"
+        ) || m.attachment.as_ref().is_some_and(|a| a.kind == "contact")
+            || (m.kind == "chat.recommended"
+                && (m.raw.contains("recommened.user") || m.raw.contains("recommend.user")))
+        {
             continue;
         }
         for url in urls_in(&m.text) {
@@ -1161,6 +1167,29 @@ mod tests {
         assert_eq!(links[0].url, "https://zalo.me/blog/chao-moi-nguoi");
         assert_eq!(links[1].url, "https://zdn.vn/a");
         assert_eq!(links[0].label, "zalo.me/blog/chao-moi-nguoi");
+    }
+
+    #[test]
+    fn extract_links_excludes_contact_cards() {
+        let mut by_attachment = msg("https://zalo.me/84901234567", false, "", 1);
+        by_attachment.kind = "chat.recommended".into();
+        by_attachment.attachment = Some(api::Attachment {
+            kind: "contact".into(),
+            ..Default::default()
+        });
+        let mut by_kind = msg("https://zalo.me/84907654321", false, "", 2);
+        by_kind.kind = "chat.contact".into();
+        let mut by_vcard = msg("https://zalo.me/84905556666", false, "", 3);
+        by_vcard.kind = "chat.vcard".into();
+        let mut by_raw = msg("https://zalo.me/84909998888", false, "", 4);
+        by_raw.kind = "chat.recommended".into();
+        by_raw.raw = r#"{"action":"recommened.user","params":"123"}"#.into();
+        let mut normal = msg("https://github.com/example/zaneik", false, "", 5);
+        normal.kind = "webchat".into();
+
+        let links = extract_links(&[by_attachment, by_kind, by_vcard, by_raw, normal], 10);
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].url, "https://github.com/example/zaneik");
     }
 
     #[test]

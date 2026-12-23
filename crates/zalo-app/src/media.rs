@@ -225,13 +225,15 @@ impl AppCore {
                            AND msg_type IN ('share.file','chat.file')
                            AND COALESCE(trashed,0)=0 AND COALESCE(hidden,0)=0
                          ORDER BY ts DESC, id DESC LIMIT 1500",
-                        // 3) Liên kết / thẻ web (cả tin có URL lẫn thẻ recommended/webcontent/link).
+                        // 3) Liên kết / thẻ web (cả tin có URL lẫn thẻ recommended/webcontent/link;
+                        // loại trừ danh thiếp nhận/gửi để không gom nhầm vào mục Link).
                         "SELECT COALESCE(msg_type,''), text, COALESCE(content,''), ts,
                                 COALESCE(msg_id,''), COALESCE(cli_msg_id,'')
                          FROM messages
                          WHERE thread_id=?1
                            AND COALESCE(trashed,0)=0 AND COALESCE(hidden,0)=0
-                           AND msg_type NOT IN ('chat.delete','chat.undo','chat.photo','chat.doodle','chat.video.msg','chat.video','chat.video.live.msg','share.file','chat.file')
+                           AND msg_type NOT IN ('chat.delete','chat.undo','chat.photo','chat.doodle','chat.video.msg','chat.video','chat.video.live.msg','share.file','chat.file','chat.contact','chat.vcard','6')
+                           AND NOT (msg_type = 'chat.recommended' AND (content LIKE '%recommened.user%' OR content LIKE '%recommend.user%'))
                            AND (
                                msg_type IN ('chat.recommended','chat.list.action','chat.webcontent','chat.webcontent.v2','chat.link')
                                OR text LIKE '%http://%'
@@ -3208,12 +3210,29 @@ fn media_from_rows_with_meta(
                     }));
                 }
             }
+            "chat.contact" | "chat.vcard" | "6" => {
+                // Không gom danh thiếp nhận/gửi vào danh sách Link trong Kho lưu trữ.
+            }
             "chat.recommended" | "chat.list.action" | "chat.webcontent" | "chat.webcontent.v2" | "chat.link" => {
                 let href = c.get("href").and_then(|x| x.as_str()).unwrap_or("").trim();
                 let action = c.get("action").and_then(|x| x.as_str()).unwrap_or("");
+                let action_low = action.to_ascii_lowercase();
+                let is_contact_card = action_low == "recommened.user"
+                    || action_low == "recommend.user"
+                    || (mt == "chat.recommended"
+                        && (c
+                            .get("description")
+                            .and_then(|x| x.as_str())
+                            .is_some_and(|s| s.contains("qrCodeUrl") || s.contains("contactUid"))
+                            || c.get("params")
+                                .and_then(|x| x.as_str())
+                                .is_some_and(|s| {
+                                    s.contains("qrCodeUrl") || s.contains("contactUid")
+                                })));
                 if !href.is_empty()
                     && (href.starts_with("https://") || href.starts_with("http://"))
-                    && !action.to_ascii_lowercase().contains("call")
+                    && !action_low.contains("call")
+                    && !is_contact_card
                     && seen_link.insert(href.to_string())
                 {
                     let title = c
@@ -4056,6 +4075,61 @@ mod tests {
         assert_eq!(links[0]["title"], "ZaNeik Docs");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn media_mapping_excludes_contact_cards_from_links() {
+        let rows = vec![
+            (
+                "chat.recommended".to_string(),
+                "Shop Acc Premium Auto".to_string(),
+                r#"{"action":"recommened.user","title":"Shop Acc Premium Auto","href":"https://zalo.me/84901234567","thumb":"https://ava.zdn.vn/a.jpg","params":"123"}"#.to_string(),
+                1_700_000_000_000i64,
+            ),
+            (
+                "chat.recommended".to_string(),
+                "Bạn B".to_string(),
+                r#"{"action":"recommend.user","title":"Bạn B","href":"https://zalo.me/84907654321","params":"456"}"#.to_string(),
+                1_700_000_001_000i64,
+            ),
+            (
+                "chat.recommended".to_string(),
+                "Danh thiếp thiếu action".to_string(),
+                r#"{"title":"Bạn C","href":"https://zalo.me/84909998888","description":"{\"qrCodeUrl\":\"https://qr-talk.zdn.vn/abc\"}"}"#.to_string(),
+                1_700_000_002_000i64,
+            ),
+            (
+                "chat.contact".to_string(),
+                "https://zalo.me/84901112222".to_string(),
+                r#"{"title":"Bạn D"}"#.to_string(),
+                1_700_000_003_000i64,
+            ),
+            (
+                "chat.vcard".to_string(),
+                "https://zalo.me/84903334444".to_string(),
+                r#"{"title":"Bạn E"}"#.to_string(),
+                1_700_000_004_000i64,
+            ),
+            (
+                "chat.recommended".to_string(),
+                "ZaNeik Repo".to_string(),
+                r#"{"action":"recommened.link","title":"ZaNeik Repo","href":"https://github.com/example/zaneik"}"#.to_string(),
+                1_700_000_005_000i64,
+            ),
+            (
+                "chat.recommended".to_string(),
+                "Nhóm chung".to_string(),
+                r#"{"title":"Nhóm chung","href":"https://zalo.me/g/abcxyz"}"#.to_string(),
+                1_700_000_006_000i64,
+            ),
+        ];
+        let v = media_from_rows_with_ts(rows, None);
+        let links = v["links"].as_array().unwrap();
+        let urls: Vec<&str> = links.iter().filter_map(|x| x["url"].as_str()).collect();
+        assert_eq!(
+            urls,
+            vec!["https://github.com/example/zaneik", "https://zalo.me/g/abcxyz"]
+        );
     }
 
     #[test]
