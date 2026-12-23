@@ -1191,17 +1191,7 @@ pub async fn load_threads_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
                                 if !s.logged_in || s.session_gen != sess_gen {
                                     return;
                                 }
-                                let mut any_changed = false;
-                                for (uid, status_opt) in updates {
-                                    let next = status_opt.unwrap_or_default();
-                                    if let Some(t) = s.threads.iter_mut().find(|t| t.id == uid) {
-                                        if t.presence != next {
-                                            t.presence = next;
-                                            any_changed = true;
-                                        }
-                                    }
-                                }
-                                if any_changed {
+                                if s.apply_presence_updates(&updates) {
                                     cx.notify();
                                 }
                             });
@@ -1319,18 +1309,20 @@ fn select_thread_inner(store: Entity<AppStore>, tid: String, scroll_bottom: bool
         if scroll_bottom {
             mark_active_read_now(store.clone(), cx);
         }
-        let (sess_gen, supports_receipts) = {
+        let (sess_gen, supports_receipts, is_plain_friend) = {
             let s = store.read(cx);
-            let ok = s
-                .threads
-                .iter()
-                .find(|t| t.id == tid)
-                .map(|t| !t.oa && !t.cloud)
+            let thread = s.threads.iter().find(|t| t.id == tid);
+            let ok = thread.map(|t| !t.oa && !t.cloud).unwrap_or(false);
+            let friend = thread
+                .map(|t| !t.group && !t.oa && !t.cloud)
                 .unwrap_or(false);
-            (s.session_gen, ok)
+            (s.session_gen, ok, friend)
         };
         if supports_receipts {
-            refresh_thread_receipts_bg(store, tid, sess_gen, cx);
+            refresh_thread_receipts_bg(store.clone(), tid.clone(), sess_gen, cx);
+        }
+        if is_plain_friend {
+            refresh_single_peer_presence_now(store, tid, sess_gen, cx);
         }
         return;
     }
@@ -1493,28 +1485,36 @@ fn select_thread_inner(store: Entity<AppStore>, tid: String, scroll_bottom: bool
     }
 
     if is_plain_friend {
-        let store_p = store.clone();
-        cx.spawn(async move |cx: &mut AsyncApp| {
-            let tid_bg = tid.clone();
-            if let Ok(Ok(status_opt)) =
-                spawn_bg(async move { api::friend_last_online_checked(&tid_bg).await }).await
-            {
-                let next = status_opt.unwrap_or_default();
-                store_p.update(cx, |s, cx| {
-                    if !s.logged_in || s.session_gen != sess_gen {
-                        return;
-                    }
-                    if let Some(t) = s.threads.iter_mut().find(|t| t.id == tid) {
-                        if t.presence != next {
-                            t.presence = next;
-                            cx.notify();
-                        }
-                    }
-                });
-            }
-        })
-        .detach();
+        refresh_single_peer_presence_now(store, tid, sess_gen, cx);
     }
+}
+
+/// Truy vấn ngay `/api/social/profile/lastOnline` cho 1 cuộc hội thoại 1-1 khi người dùng
+/// bấm mở (hoặc bấm lại) hội thoại đó, đồng bộ kết quả cho cả sidebar lẫn danh sách bạn bè.
+fn refresh_single_peer_presence_now(
+    store: Entity<AppStore>,
+    tid: String,
+    sess_gen: u64,
+    cx: &mut App,
+) {
+    let store_p = store.clone();
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let tid_bg = tid.clone();
+        if let Ok(Ok(status_opt)) =
+            spawn_bg(async move { api::friend_last_online_checked(&tid_bg).await }).await
+        {
+            let next = status_opt.unwrap_or_default();
+            store_p.update(cx, |s, cx| {
+                if !s.logged_in || s.session_gen != sess_gen {
+                    return;
+                }
+                if s.set_peer_presence(&tid, next) {
+                    cx.notify();
+                }
+            });
+        }
+    })
+    .detach();
 }
 
 /// Làm mới ngầm trạng thái Đã nhận (1 tick) / Đã xem (2 tick) từ server khi mở hội thoại

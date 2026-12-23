@@ -1245,6 +1245,7 @@ fn main() {
         // Khởi chạy event pump WS/Sync/Call/System + refresh định kỳ + kiểm tra cập nhật nền + khôi phục phiên.
         app::events::start_event_pump(store.clone(), cx);
         app::events::start_periodic_refresh(store.clone(), cx);
+        app::events::start_periodic_presence_refresh(store.clone(), cx);
         app::updater_actions::start_background_update_check(store.clone(), cx);
         ui::app_lock::start(store.clone(), cx);
 
@@ -1260,6 +1261,8 @@ fn main() {
                 if guard.map(|h| h.window_id() == win_id).unwrap_or(false) {
                     *guard = None;
                     system::SystemManager::set_window_focused(false);
+                    ui::common::set_main_window_active(false);
+                    app::events::on_window_blurred_presence(store_closed.clone(), cx);
                     if !*reopening_closed.borrow() {
                         ui::app_lock::lock(&store_closed, cx);
                     }

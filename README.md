@@ -86,7 +86,7 @@ Toàn bộ các crate nằm trọn trong Cargo workspace, không phụ thuộc k
 ZaNeik/
 ├── src/                        Giao diện GPUI, AppStore, tích hợp hệ thống & Auto-Updater
 │   ├── main.rs                 Khởi chạy GPUI + Tokio, quản lý cửa sổ chính & cửa sổ gọi
-│   ├── api.rs                  Lớp cầu nối bất đồng bộ giữa UI và AppCore
+│   ├── api/                    Lớp cầu nối bất đồng bộ giữa UI và AppCore
 │   ├── app/                    AppStore, event pump realtime, actions (chat/social/media/call)
 │   ├── ui/                     Thành phần giao diện thuần GPUI (rail, sidebar, chat, screenshot editor, settings…)
 │   └── system/                 System tray, global hotkey, chụp màn hình, OCR cục bộ, thông báo, updater (Ed25519)

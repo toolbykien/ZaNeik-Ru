@@ -145,6 +145,369 @@ pub fn start_periodic_refresh(store: Entity<AppStore>, cx: &mut App) {
     .detach();
 }
 
+/// Báo trạng thái hoạt động của chính bản thân lên máy chủ Zalo (`/api/social/profile/ping` hoặc `deactive`).
+/// Tự chống gửi lặp quá dày khi người dùng chuyển cửa sổ liên tục (debounce 20 giây cho `active = true`).
+pub fn report_self_active_status(store: Entity<AppStore>, active: bool, cx: &mut App) {
+    static LAST_ACTIVE_PING_MS: std::sync::atomic::AtomicI64 =
+        std::sync::atomic::AtomicI64::new(0);
+    let can_send = store.read_with(cx, |s, _| {
+        s.logged_in
+            && s.network_banner != super::store::NetworkBannerState::Offline
+            && (!active || !s.app_lock.locked())
+    });
+    if !can_send {
+        return;
+    }
+    let now = now_ms();
+    if active {
+        let prev = LAST_ACTIVE_PING_MS.load(std::sync::atomic::Ordering::Relaxed);
+        if now.saturating_sub(prev) < 20_000 {
+            return;
+        }
+        LAST_ACTIVE_PING_MS.store(now, std::sync::atomic::Ordering::Relaxed);
+    } else {
+        LAST_ACTIVE_PING_MS.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+    spawn_bg(async move {
+        let _ = api::update_active_status(active).await;
+    });
+}
+
+/// Quét nhanh trạng thái online cho top hội thoại 1-1 trên sidebar + các hội thoại đang có chấm xanh
+/// (ngưỡng cache 55 giây) để chấm xanh trên sidebar luôn cập nhật tự động mỗi 1 phút mà không cần
+/// bấm vào cuộc trò chuyện.
+fn refresh_sidebar_presence_now(store: Entity<AppStore>, cx: &mut App) {
+    if !system::window_focused() {
+        return;
+    }
+    let snapshot = store.read_with(cx, |s, _| {
+        if !s.logged_in
+            || s.app_lock.locked()
+            || s.network_banner == super::store::NetworkBannerState::Offline
+        {
+            return None;
+        }
+        let mut uids: Vec<String> = Vec::new();
+        fn push_uid(uids: &mut Vec<String>, id: &str) {
+            let id = id.trim();
+            if !id.is_empty() && !uids.iter().any(|u| u == id) {
+                uids.push(id.to_string());
+            }
+        }
+        if let Some(ref aid) = s.active {
+            if s.threads
+                .iter()
+                .any(|t| &t.id == aid && !t.group && !t.oa && !t.cloud)
+            {
+                push_uid(&mut uids, aid);
+            }
+        }
+        for t in s
+            .threads
+            .iter()
+            .filter(|t| !t.group && !t.oa && !t.cloud && t.presence == "online")
+        {
+            push_uid(&mut uids, &t.id);
+        }
+        for t in s
+            .threads
+            .iter()
+            .filter(|t| !t.group && !t.oa && !t.cloud && !t.hidden)
+            .take(15)
+        {
+            push_uid(&mut uids, &t.id);
+        }
+        Some((s.session_gen, uids))
+    });
+    let Some((sess_gen, uids)) = snapshot else {
+        return;
+    };
+    if uids.is_empty() {
+        return;
+    }
+    let st = store.clone();
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<(String, Option<String>)>>();
+        let bg = spawn_bg(async move {
+            api::refresh_friends_presence_chunked_with_ttl(uids, 55_000, 20, false, |chunk| {
+                let _ = tx.send(chunk);
+            })
+            .await;
+        });
+        while let Some(chunk) = rx.recv().await {
+            let keep_going = st.update(cx, |s, cx| {
+                if !s.logged_in || s.session_gen != sess_gen {
+                    return false;
+                }
+                if s.apply_presence_updates(&chunk) {
+                    cx.notify();
+                }
+                true
+            });
+            if !keep_going {
+                break;
+            }
+        }
+        let _ = bg.await;
+    })
+    .detach();
+}
+
+/// Khởi động hai vòng làm mới trạng thái online định kỳ khi đã đăng nhập, có mạng và **cửa sổ đang được focus**:
+/// - Mỗi **5 phút**: quét nhẹ (`refresh_friends_presence_chunked`) cho toàn bộ danh sách bạn bè đã tải.
+/// - Mỗi **1 phút**:
+///   1) Gửi ping trạng thái hoạt động của chính bản thân (`/api/social/profile/ping`) cho đối phương thấy đang online.
+///   2) Làm mới trực tiếp cuộc hội thoại 1-1 đang mở (cập nhật *"Đang hoạt động"* ↔ *"Truy cập X phút trước"* sát từng phút).
+///   3) Làm mới nhẹ top hội thoại 1-1 trên sidebar + các tài khoản đang có chấm xanh.
+/// Khi cửa sổ mất focus / thu nhỏ / ẩn xuống khay hệ thống, cả hai vòng tự tạm dừng hoàn toàn.
+pub fn start_periodic_presence_refresh(store: Entity<AppStore>, cx: &mut App) {
+    let st_batch = store.clone();
+    cx.spawn(async move |cx: &mut AsyncApp| loop {
+        cx.background_executor()
+            .timer(Duration::from_secs(300))
+            .await;
+        if !system::window_focused() {
+            continue;
+        }
+        let should_run = cx.update(|cx| {
+            let s = st_batch.read(cx);
+            !cx.windows().is_empty()
+                && s.logged_in
+                && !s.app_lock.locked()
+                && s.network_banner != super::store::NetworkBannerState::Offline
+        });
+        if should_run {
+            let st = st_batch.clone();
+            let _ = cx.update(|cx| refresh_friends_presence_now(st, false, cx));
+        }
+    })
+    .detach();
+
+    let st_active = store;
+    cx.spawn(async move |cx: &mut AsyncApp| loop {
+        cx.background_executor()
+            .timer(Duration::from_secs(60))
+            .await;
+        if !system::window_focused() {
+            continue;
+        }
+        let (should_ping, target) = cx.update(|cx| {
+            let s = st_active.read(cx);
+            if cx.windows().is_empty()
+                || !s.logged_in
+                || s.app_lock.locked()
+                || s.network_banner == super::store::NetworkBannerState::Offline
+            {
+                return (false, None);
+            }
+            let active_target = s.active.as_ref().and_then(|aid| {
+                let is_plain_friend = s
+                    .threads
+                    .iter()
+                    .find(|t| &t.id == aid)
+                    .map(|t| !t.group && !t.oa && !t.cloud)
+                    .unwrap_or(false);
+                if is_plain_friend {
+                    Some((s.session_gen, aid.clone()))
+                } else {
+                    None
+                }
+            });
+            (true, active_target)
+        });
+        if !should_ping {
+            continue;
+        }
+        // 1) Báo cho Zalo máy chủ biết bản thân đang hoạt động khi cửa sổ đang focus.
+        let st_ping = st_active.clone();
+        let _ = cx.update(|cx| report_self_active_status(st_ping, true, cx));
+
+        // 2) Làm mới trực tiếp cuộc hội thoại 1-1 đang mở (luôn bỏ qua cache).
+        if let Some((sess_gen, tid)) = target {
+            let tid_bg = tid.clone();
+            if let Ok(Ok(status_opt)) =
+                spawn_bg(async move { api::friend_last_online_checked(&tid_bg).await }).await
+            {
+                let next = status_opt.unwrap_or_default();
+                st_active.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return;
+                    }
+                    if s.set_peer_presence(&tid, next) {
+                        cx.notify();
+                    }
+                });
+            }
+        }
+
+        // 3) Làm mới nhẹ top hội thoại 1-1 trên sidebar để chấm xanh tự cập nhật mỗi phút.
+        let st_sb = st_active.clone();
+        let _ = cx.update(|cx| refresh_sidebar_presence_now(st_sb, cx));
+    })
+    .detach();
+}
+
+/// Gọi khi cửa sổ chính được focus / mở lại từ khay hệ thống:
+/// - Báo ngay `/api/social/profile/ping` để đối phương thấy bản thân đang hoạt động.
+/// - Làm mới ngay cuộc hội thoại 1-1 đang mở + top sidebar nếu cache quá 55 giây.
+/// - Khởi chạy lại đợt quét nền cho danh sách bạn bè (chỉ hỏi các UID quá hạn cache 5 phút).
+pub fn on_window_focused_presence(store: Entity<AppStore>, cx: &mut App) {
+    if !system::window_focused() {
+        return;
+    }
+    report_self_active_status(store.clone(), true, cx);
+    let active_target = store.read_with(cx, |s, _| {
+        if !s.logged_in
+            || s.app_lock.locked()
+            || s.network_banner == super::store::NetworkBannerState::Offline
+        {
+            return None;
+        }
+        let aid = s.active.as_ref()?;
+        let is_plain_friend = s
+            .threads
+            .iter()
+            .find(|t| &t.id == aid)
+            .map(|t| !t.group && !t.oa && !t.cloud)
+            .unwrap_or(false);
+        if !is_plain_friend {
+            return None;
+        }
+        let stale_1m = api::friend_presence_age_ms(aid)
+            .map(|age| age >= 55_000)
+            .unwrap_or(true);
+        if stale_1m {
+            Some((s.session_gen, aid.clone()))
+        } else {
+            None
+        }
+    });
+    if let Some((sess_gen, tid)) = active_target {
+        let st = store.clone();
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            let tid_bg = tid.clone();
+            if let Ok(Ok(status_opt)) =
+                spawn_bg(async move { api::friend_last_online_checked(&tid_bg).await }).await
+            {
+                let next = status_opt.unwrap_or_default();
+                st.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return;
+                    }
+                    if s.set_peer_presence(&tid, next) {
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+    refresh_sidebar_presence_now(store.clone(), cx);
+    refresh_friends_presence_now(store, false, cx);
+}
+
+/// Gọi khi cửa sổ mất focus hoặc đóng xuống khay hệ thống: báo `/api/social/profile/deactive`
+/// để không giữ trạng thái đang online giả khi ứng dụng đang chạy ẩn dưới nền.
+pub fn on_window_blurred_presence(store: Entity<AppStore>, cx: &mut App) {
+    report_self_active_status(store, false, cx);
+}
+
+/// Quét nhẹ trạng thái online thực tế (`/api/social/profile/lastOnline`) cho các hội thoại 1-1
+/// ưu tiên và danh sách bạn bè đã tải, cập nhật dần từng lô về cả `threads` và `friends`.
+pub fn refresh_friends_presence_now(store: Entity<AppStore>, force: bool, cx: &mut App) {
+    if !force && !system::window_focused() {
+        return;
+    }
+    static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if RUNNING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+
+    let snapshot = store.read_with(cx, |s, _| {
+        if !s.logged_in || s.network_banner == super::store::NetworkBannerState::Offline {
+            return None;
+        }
+        let mut uids: Vec<String> = Vec::new();
+        fn push_uid(uids: &mut Vec<String>, id: &str) {
+            let id = id.trim();
+            if !id.is_empty() && !uids.iter().any(|u| u == id) {
+                uids.push(id.to_string());
+            }
+        }
+        if let Some(ref aid) = s.active {
+            if s.threads
+                .iter()
+                .any(|t| &t.id == aid && !t.group && !t.oa && !t.cloud)
+            {
+                push_uid(&mut uids, aid);
+            }
+        }
+        // Ưu tiên kiểm tra lại những người đang có chấm xanh để phát hiện kịp khi họ offline.
+        for t in s
+            .threads
+            .iter()
+            .filter(|t| !t.group && !t.oa && !t.cloud && t.presence == "online")
+        {
+            push_uid(&mut uids, &t.id);
+        }
+        // Top 20 hội thoại 1-1 gần nhất trên sidebar.
+        for t in s
+            .threads
+            .iter()
+            .filter(|t| !t.group && !t.oa && !t.cloud && !t.hidden)
+            .take(20)
+        {
+            push_uid(&mut uids, &t.id);
+        }
+        // Đồng bộ trạng thái hoạt động cho toàn bộ danh sách bạn bè đã tải (tối đa 500 người/lượt).
+        for f in &s.friends {
+            push_uid(&mut uids, &f.uid);
+            if uids.len() >= 500 {
+                break;
+            }
+        }
+        Some((s.session_gen, uids))
+    });
+
+    let Some((sess_gen, uids)) = snapshot else {
+        RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
+        return;
+    };
+    if uids.is_empty() {
+        RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
+        return;
+    }
+
+    let st = store.clone();
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<(String, Option<String>)>>();
+        let bg = spawn_bg(async move {
+            api::refresh_friends_presence_chunked(uids, force, 500, |chunk| {
+                let _ = tx.send(chunk);
+            })
+            .await;
+        });
+
+        while let Some(chunk) = rx.recv().await {
+            let keep_going = st.update(cx, |s, cx| {
+                if !s.logged_in || s.session_gen != sess_gen {
+                    return false;
+                }
+                if s.apply_presence_updates(&chunk) {
+                    cx.notify();
+                }
+                true
+            });
+            if !keep_going {
+                break;
+            }
+        }
+        let _ = bg.await;
+        RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
+    })
+    .detach();
+}
+
 /// Kiểm tra nhanh kết nối Internet ở luồng nền Tokio (không chặn luồng UI):
 /// - Nếu máy tính đang cấu hình proxy hệ thống / biến môi trường: kiểm tra đường hầm qua proxy tới `chat.zalo.me:443`.
 /// - Nếu vào mạng trực tiếp: ưu tiên cổng HTTPS `chat.zalo.me:443`, dự phòng `1.1.1.1:443`.
@@ -269,6 +632,12 @@ pub fn boot_session(store: Entity<AppStore>, cx: &mut App) {
                     load_emoji(store.clone(), cx);
                     load_me(store.clone(), cx);
                     chat_actions::load_threads(store.clone(), cx);
+                    // Nạp danh sách bạn bè và quét trạng thái hoạt động (`refresh_friends_presence_chunked`)
+                    // ngay lúc khởi động để tab Danh sách bạn bè luôn sẵn sàng khi người dùng bấm vào.
+                    super::social_actions::load_contacts_now(store.clone(), cx);
+                    if system::window_focused() {
+                        report_self_active_status(store.clone(), true, cx);
+                    }
                 }
             });
             // Bảo trì lưu trữ & tối ưu DB âm thầm 1 lần sau khi UI đã khởi động xong (3s).
@@ -1117,6 +1486,10 @@ fn handle_qr_done(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
     load_emoji(store.clone(), cx);
     load_me(store.clone(), cx);
     chat_actions::load_threads(store.clone(), cx);
+    super::social_actions::load_contacts_now(store.clone(), cx);
+    if system::window_focused() {
+        report_self_active_status(store.clone(), true, cx);
+    }
     let store_saved = store.clone();
     cx.spawn(async move |cx: &mut AsyncApp| {
         chat_actions::hydrate_saved_files_async(store_saved, cx).await;
@@ -2819,15 +3192,8 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
             api::note_friend_presence(&tid, p_opt.clone());
             let p = p_opt.unwrap_or_default();
             store.update(cx, |s, cx| {
-                if let Some(t) = s
-                    .threads
-                    .iter_mut()
-                    .find(|t| t.id == tid && !t.group && !t.oa)
-                {
-                    if t.presence != p {
-                        t.presence = p;
-                        cx.notify();
-                    }
+                if s.set_peer_presence(&tid, p) {
+                    cx.notify();
                 }
             });
         }
@@ -2867,6 +3233,7 @@ pub fn update_thread_from_message(
         } else {
             s.account.trim().to_string()
         };
+        let mut marked_peer_online = false;
         for t in s.threads.iter_mut() {
             if t.id == tid {
                 found = true;
@@ -2890,6 +3257,7 @@ pub fn update_thread_from_message(
                 if !m.mine && !t.group && !t.oa && !t.cloud && (now_ms() - m.ts).abs() < 120_000 {
                     t.presence = "online".to_string();
                     api::note_friend_presence(tid, Some("online".to_string()));
+                    marked_peer_online = true;
                 }
                 if active || (m.mine && is_latest) {
                     t.unread = 0;
@@ -2897,6 +3265,18 @@ pub fn update_thread_from_message(
                 } else if !m.mine {
                     t.unread += 1;
                 }
+            }
+        }
+        if marked_peer_online {
+            let mut changed_friend = false;
+            for f in &mut s.friends {
+                if f.uid == tid && !f.online {
+                    f.online = true;
+                    changed_friend = true;
+                }
+            }
+            if changed_friend {
+                s.friends_presence_rev = s.friends_presence_rev.wrapping_add(1);
             }
         }
         if active || (m.mine && is_latest) {

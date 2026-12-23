@@ -278,6 +278,7 @@ pub struct AppStore {
     // --- Danh bạ, Lời mời kết bạn, Bình chọn, Thông báo, Tin ẩn ---
     pub contacts_tab: usize,
     pub friends: Vec<api::FriendItem>,
+    pub friends_presence_rev: u64,
     /// uid -> alias riêng, chỉ để hiển thị.
     pub user_aliases: std::sync::Arc<HashMap<String, String>>,
     pub friends_loading: bool,
@@ -601,6 +602,7 @@ impl AppStore {
             pending_liquid_cues: Vec::new(),
             contacts_tab: 0,
             friends: Vec::new(),
+            friends_presence_rev: 0,
             user_aliases: std::sync::Arc::default(),
             friends_loading: false,
             incoming_reqs: Vec::new(),
@@ -935,6 +937,51 @@ impl AppStore {
     /// Alias của thành viên (uid rồi global).
     pub fn alias_of(&self, uid: &str, global: &str) -> Option<&str> {
         alias_lookup(&self.user_aliases, uid, global)
+    }
+
+    /// Đồng bộ trạng thái online / lastOnline cho cả danh sách hội thoại (`threads`)
+    /// và danh sách bạn bè (`friends`); trả `true` nếu có thay đổi để UI gọi `cx.notify()`.
+    pub fn set_peer_presence(&mut self, uid: &str, next: String) -> bool {
+        let uid = uid.trim();
+        if uid.is_empty() {
+            return false;
+        }
+        let is_online = next == "online" || next == "1";
+        let mut changed = false;
+        if let Some(t) = self
+            .threads
+            .iter_mut()
+            .find(|t| t.id == uid && !t.group && !t.oa && !t.cloud)
+        {
+            if t.presence != next {
+                t.presence = next;
+                changed = true;
+            }
+        }
+        let mut friend_changed = false;
+        for f in &mut self.friends {
+            if f.uid == uid && f.online != is_online {
+                f.online = is_online;
+                friend_changed = true;
+            }
+        }
+        if friend_changed {
+            self.friends_presence_rev = self.friends_presence_rev.wrapping_add(1);
+            changed = true;
+        }
+        changed
+    }
+
+    /// Áp dụng hàng loạt kết quả kiểm tra trạng thái online cho cả `threads` và `friends`.
+    pub fn apply_presence_updates(&mut self, updates: &[(String, Option<String>)]) -> bool {
+        let mut any_changed = false;
+        for (uid, status_opt) in updates {
+            let next = status_opt.clone().unwrap_or_default();
+            if self.set_peer_presence(uid, next) {
+                any_changed = true;
+            }
+        }
+        any_changed
     }
 
     /// Thay cả map; trả `true` nếu có đổi.

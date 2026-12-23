@@ -29,8 +29,8 @@ use crate::ui::theme::{Palette, contrast_ink_for_rgb, hex, hexa, mix_rgb};
 /// Chiều cao khoảng đệm dọc trên/dưới dành cho đuôi slime khi kéo giãn.
 pub const DROPLET_PAD_Y: f32 = 32.0;
 /// Khoảng cách mỗi slot bubble nổi (60px thẻ + 8px khe hở).
-pub const PEEK_SLOT_H: f32 = 60.0;
-pub const PEEK_SLOT_PITCH: f32 = 68.0;
+pub const PEEK_SLOT_H: f32 = 66.0;
+pub const PEEK_SLOT_PITCH: f32 = 74.0;
 /// Vùng an toàn theo chiều dọc giữa Chat Header (56px) và Composer (66px).
 const TOP_SAFE_PX: f32 = 66.0;
 const BOT_SAFE_MARGIN_PX: f32 = 76.0;
@@ -1521,51 +1521,15 @@ pub fn render_peek_bubble_stack(
             format!("+{}", b.unread_delta)
         };
 
-        let mut card_inner = div()
-            .id(ElementId::Name(SharedString::from(format!(
-                "peek-bbl-{}",
-                b.thread_id
-            ))))
-            .absolute()
-            .left(px(0.0))
-            .w(px(286.0))
-            .h(px(PEEK_SLOT_H))
-            .px(px(10.0))
-            .rounded(px(13.0))
-            .overflow_hidden()
-            .bg(pal.glass)
-            .border_1()
-            .border_color(if promoted {
-                pal.accent
-            } else {
-                pal.border_strong
-            })
-            .shadow(vec![BoxShadow {
-                color: hexa(0x000000, if pal.is_dark { 0.46 } else { 0.14 }),
-                offset: point(px(0.0), px(8.0)),
-                blur_radius: px(22.0),
-                spread_radius: px(0.0),
-                inset: false,
-            }])
-            .occlude()
+        let content_row = div()
+            .flex_1()
+            .w_full()
+            .px(px(11.0))
+            .pt(px(8.0))
+            .pb(px(if show_timer_bar { 5.0 } else { 8.0 }))
             .flex()
             .items_center()
             .gap(px(9.0))
-            .cursor_pointer()
-            .hover(move |s| s.border_color(pal.accent))
-            .on_hover(move |hovered, _, cx| {
-                st_hover.update(cx, |s, _| {
-                    s.set_peek_bubble_hover(&tid_hover, *hovered);
-                });
-            })
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(move |_, _, cx| {
-                cx.stop_propagation();
-                st_open.update(cx, |s, _| {
-                    s.set_peek_bubble_hover(&tid_open, false);
-                });
-                chat_actions::select_thread(st_open.clone(), tid_open.clone(), cx);
-            })
             .child(av)
             .child(
                 div()
@@ -1629,23 +1593,80 @@ pub fn render_peek_bubble_stack(
                     .child(icon(IconKind::Close, 11.0, pal.muted)),
             );
 
+        let mut card_inner = div()
+            .id(ElementId::Name(SharedString::from(format!(
+                "peek-bbl-{}",
+                b.thread_id
+            ))))
+            .absolute()
+            .left(px(0.0))
+            .w(px(286.0))
+            .h(px(PEEK_SLOT_H))
+            .rounded(px(14.0))
+            .overflow_hidden()
+            .bg(pal.surface)
+            .border_1()
+            .border_color(if promoted {
+                pal.accent
+            } else {
+                pal.border_strong
+            })
+            .shadow(vec![BoxShadow {
+                color: hexa(0x000000, if pal.is_dark { 0.46 } else { 0.14 }),
+                offset: point(px(0.0), px(8.0)),
+                blur_radius: px(22.0),
+                spread_radius: px(0.0),
+                inset: false,
+            }])
+            .occlude()
+            .flex()
+            .flex_col()
+            .justify_between()
+            .cursor_pointer()
+            .hover(move |s| s.border_color(pal.accent))
+            .on_hover(move |hovered, _, cx| {
+                st_hover.update(cx, |s, _| {
+                    s.set_peek_bubble_hover(&tid_hover, *hovered);
+                });
+            })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                st_open.update(cx, |s, _| {
+                    s.set_peek_bubble_hover(&tid_open, false);
+                });
+                chat_actions::select_thread(st_open.clone(), tid_open.clone(), cx);
+            })
+            .child(content_row);
+
         if show_timer_bar {
+            // Thanh đếm ngược đặt gọn bên trong lề và bo tròn hai đầu giống thông báo desktop,
+            // không bị tràn ra ngoài bo góc của thẻ thông báo.
             let dur_ms = ttl_ms.clamp(1500, 15000) as u64;
-            let bar = div()
-                .absolute()
-                .left_0()
-                .bottom_0()
-                .h(px(2.0))
-                .bg(pal.accent)
-                .with_animation(
-                    ElementId::Name(SharedString::from(format!(
-                        "peek-bbl-bar-{}-{}",
-                        b.thread_id, b.timer_gen
-                    ))),
-                    Animation::new(Duration::from_millis(dur_ms)),
-                    |el, delta| el.w(px((1.0 - delta).max(0.0) * 286.0)),
-                );
-            card_inner = card_inner.child(bar);
+            let bar_inner_w = 286.0 - 22.0;
+            let progress_bar = div().w_full().px(px(11.0)).pb(px(7.0)).child(
+                div()
+                    .w_full()
+                    .h(px(3.0))
+                    .rounded_full()
+                    .bg(pal.surface2)
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .h_full()
+                            .rounded_full()
+                            .bg(pal.accent)
+                            .with_animation(
+                                ElementId::Name(SharedString::from(format!(
+                                    "peek-bbl-bar-{}-{}",
+                                    b.thread_id, b.timer_gen
+                                ))),
+                                Animation::new(Duration::from_millis(dur_ms)),
+                                move |el, delta| el.w(px((1.0 - delta).max(0.0) * bar_inner_w)),
+                            ),
+                    ),
+            );
+            card_inner = card_inner.child(progress_bar);
         }
 
         let card = card_inner

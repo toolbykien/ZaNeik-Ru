@@ -265,7 +265,7 @@ pub struct ContactsPaneView {
     friends_list_state: ListState,
     groups_scroll: UniformListScrollHandle,
     reqs_scroll: ScrollHandle,
-    cached_friends_key: (usize, String, bool, bool),
+    cached_friends_key: (usize, u64, String, bool, bool),
     cached_friends: Rc<Vec<FriendListItem>>,
     cached_friends_count: usize,
     cached_groups_key: (usize, String),
@@ -345,9 +345,11 @@ impl ContactsPaneView {
             }),
         );
 
-        // Nạp danh bạ lần đầu nếu chưa có dữ liệu.
+        // Nạp danh bạ lần đầu nếu chưa có dữ liệu; nếu đã có sẵn thì làm mới nhẹ trạng thái online.
         if store.read(cx).friends.is_empty() && !store.read(cx).friends_loading {
             social_actions::load_contacts_now(store.clone(), cx);
+        } else if !store.read(cx).friends.is_empty() {
+            crate::app::events::refresh_friends_presence_now(store.clone(), false, cx);
         }
 
         Self {
@@ -358,7 +360,7 @@ impl ContactsPaneView {
             friends_list_state: ListState::new(0, ListAlignment::Top, px(280.0)),
             groups_scroll: UniformListScrollHandle::new(),
             reqs_scroll: ScrollHandle::new(),
-            cached_friends_key: (usize::MAX, String::new(), false, true),
+            cached_friends_key: (usize::MAX, u64::MAX, String::new(), false, true),
             cached_friends: Rc::new(Vec::new()),
             cached_friends_count: 0,
             cached_groups_key: (usize::MAX, String::new()),
@@ -690,12 +692,13 @@ impl ContactsPaneView {
         lang: Lang,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (loading, total_friends, online_cnt) = {
+        let (loading, total_friends, online_cnt, presence_rev) = {
             let s = self.store.read(cx);
             (
                 s.friends_loading,
                 s.friends.len(),
                 s.friends.iter().filter(|f| f.online).count(),
+                s.friends_presence_rev,
             )
         };
         let query = crate::ui::sidebar::fold_vi_search(self.search_input.read(cx).value().trim());
@@ -703,7 +706,7 @@ impl ContactsPaneView {
         let sort_az = self.sort_az;
 
         // Cache danh sách bạn bè đã lọc/sắp xếp & ảo hoá bằng `gpui::list` để >500 bạn cuộn 120Hz không lag.
-        let key = (total_friends, query.clone(), only_online, sort_az);
+        let key = (total_friends, presence_rev, query.clone(), only_online, sort_az);
         if self.cached_friends_key != key {
             let all = self.store.read(cx).friends.clone();
             let mut rows: Vec<api::FriendItem> = all

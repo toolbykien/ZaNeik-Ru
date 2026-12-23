@@ -943,7 +943,8 @@ fn load_contacts_inner(store: Entity<AppStore>, force: bool, cx: &mut App) {
             .ok()
             .and_then(|r| r.ok());
         match res {
-            Ok(Ok(list)) => {
+            Ok(Ok(mut list)) => {
+                let mut should_refresh_presence = false;
                 st_bg.update(cx, |s, cx| {
                     if !s.logged_in || s.session_gen != sess_gen {
                         return;
@@ -955,20 +956,43 @@ fn load_contacts_inner(store: Entity<AppStore>, force: bool, cx: &mut App) {
                                     if !f.avatar.is_empty() && th.avatar != f.avatar {
                                         th.avatar = f.avatar.clone();
                                     }
-                                    if f.online && th.presence != "online" {
-                                        th.presence = "online".to_string();
-                                    }
+                                    // Không ghi đè chấm xanh `th.presence = "online"` từ danh sách
+                                    // `getfriends` (Zalo trả `isActiveWeb`/`isActive` là cờ kích hoạt tài khoản,
+                                    // không phải trạng thái đang online thực tế). Trạng thái online chỉ lấy từ
+                                    // `/api/social/profile/lastOnline` hoặc WebSocket `online_status`.
                                 }
                             }
                         }
+                        // Kế thừa ngay trạng thái online đã xác thực từ cache `lastOnline` hoặc `threads`.
+                        for f in &mut list {
+                            let from_cache = api::cached_friend_presence(&f.uid)
+                                .flatten()
+                                .is_some_and(|p| p == "online" || p == "1");
+                            let from_thread = s.threads.iter().any(|t| {
+                                t.id == f.uid
+                                    && !t.group
+                                    && !t.oa
+                                    && !t.cloud
+                                    && (t.presence == "online" || t.presence == "1")
+                            });
+                            f.online = from_cache || from_thread;
+                        }
+                        should_refresh_presence = true;
                     }
                     if let Some(a) = aliases {
                         s.set_user_aliases(a);
                     }
                     s.friends = list;
+                    s.friends_presence_rev = s.friends_presence_rev.wrapping_add(1);
                     s.friends_loading = false;
                     cx.notify();
                 });
+                if should_refresh_presence {
+                    let st_p = st_bg.clone();
+                    let _ = cx.update(|cx| {
+                        crate::app::events::refresh_friends_presence_now(st_p, force, cx)
+                    });
+                }
             }
             Ok(Err(e)) => {
                 st_bg.update(cx, |s, cx| {

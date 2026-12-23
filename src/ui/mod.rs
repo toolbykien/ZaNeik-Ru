@@ -291,6 +291,7 @@ impl RootShell {
                 sync_native_titlebar(window, &this.store.read(cx).shell_settings.theme);
             }
             if !active {
+                crate::app::events::on_window_blurred_presence(this.store.clone(), cx);
                 this.cancel_droplet_drag(cx);
                 let vp = window.viewport_size();
                 if f32::from(vp.width) < 50.0 || f32::from(vp.height) < 50.0 {
@@ -311,6 +312,7 @@ impl RootShell {
                     return;
                 }
                 chat_actions::mark_active_read_now(this.store.clone(), cx);
+                crate::app::events::on_window_focused_presence(this.store.clone(), cx);
             }
         }));
 
